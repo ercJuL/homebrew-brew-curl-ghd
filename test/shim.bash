@@ -55,6 +55,23 @@ module OfflineGhostSocketRoot
   end
 end
 GhostInstance.singleton_class.prepend(OfflineGhostSocketRoot)
+# The adapter must not read a real GUI's user configuration during offline
+# tests; a private home keeps preset checks inside the fixture.
+require 'etc'
+module OfflinePrivateHome
+  def home(user = nil)
+    ENV['TEST_PRIVATE_HOME'] || super
+  end
+
+  def getpwuid(uid = nil)
+    original = super
+    return original unless ENV['TEST_PRIVATE_HOME']
+
+    Struct.new(:dir).new(ENV['TEST_PRIVATE_HOME'])
+  end
+end
+Dir.singleton_class.prepend(OfflinePrivateHome)
+Etc.singleton_class.prepend(OfflinePrivateHome)
 RUBY
 cat >"$fixture/io-guard.rb" <<'RUBY'
 # Records content reads of the one ordinary target so the test can prove that a
@@ -399,10 +416,17 @@ def option(name, default=""):
     return rest[rest.index(name) + 1] if name in rest else default
 
 if command == "add":
-    url, folder, name = option("--folder"), option("--folder"), option("--name")
+    allowed = {"--folder", "-o", "--name", "--select", "-H", "--header", "--conflict"}
+    for argument in rest:
+        if argument.startswith("-") and argument not in allowed:
+            sys.stderr.write("ghd add: unrecognized arguments: " + argument + "\n")
+            raise SystemExit(2)
+    folder = option("--folder", option("-o"))
+    name = option("--name")
     url = next((a for a in rest if not a.startswith("-")), "")
+    headers = [rest[i + 1] for i, a in enumerate(rest[:-1]) if a in ("-H", "--header")]
     task = "tsk_" + hashlib.sha256(name.encode()).hexdigest()[:32]
-    if mode == "fail":
+    if mode in ("fail", "direct-fail"):
         reply({"error": {"code": "addFailed", "message": "folder is blocked"}}, 1)
     if mode == "invalid-json":
         sys.stdout.write("not json at all\n")
@@ -429,6 +453,31 @@ if command == "add":
         with open(os.environ["TEST_GHD_TASKS"], "a", encoding="utf-8") as tasks:
             tasks.write(task + "\t" + name + "\n")
         reply({"result": [{"url": url, "taskId": task, "name": name}]})
+    if mode.startswith("direct"):
+        # Direct mode never contacts the declared URL: Ghost itself writes the
+        # bytes into the caller's absolute folder and keeps that file's inode.
+        actual = name + ".renamed" if mode == "direct-renamed" else name
+        if mode not in ("direct-no-write",):
+            os.makedirs(folder, exist_ok=True)
+            body = os.environ.get("TEST_GHD_DIRECT_BODY",
+                                  os.environ.get("TEST_CURL_BODY", "0123456789ab")).encode()
+            if mode == "direct-size":
+                body = body[:-1]
+            staged = os.path.join(folder, actual)
+            with open(staged, "wb") as handle:
+                handle.write(body)
+            inode_log = os.environ.get("TEST_GHD_INODE")
+            if inode_log:
+                with open(inode_log, "w", encoding="utf-8") as log:
+                    log.write(str(os.stat(staged).st_ino))
+            stamp = os.environ.get("TEST_GHD_DIRECT_MTIME")
+            if stamp:
+                os.utime(staged, (int(stamp), int(stamp)))
+        with open(os.environ["TEST_GHD_TASKS"], "a", encoding="utf-8") as tasks:
+            tasks.write(task + "\t" + actual + "\n")
+        if mode == "direct-missing-name":
+            reply({"result": [{"url": url, "taskId": task}]})
+        reply({"result": [{"url": url, "taskId": task, "name": actual}]})
     base_headers = {"Accept": "*/*", "Accept-Encoding": "identity"}
     # Ghost 4.6.4 first requests one byte (Range: bytes=1-1) to learn the
     # representation, closes without reading the body, and only then asks for
@@ -601,7 +650,8 @@ reset() {
   : >"$TEST_HTTP_LOG"
   unset TEST_GHD_ADD_MODE TEST_GHD_WAIT_MODE TEST_CURL_MODE TEST_CURL_NO_RANGE \
         TEST_CURL_ETAG TEST_CURL_MTIME TEST_GHD_VERSION TEST_GHD_PARTIAL_FOLDER \
-        TEST_GHD_PARTIAL_NAME TEST_CURL_EXIT
+        TEST_GHD_PARTIAL_NAME TEST_CURL_EXIT TEST_GHD_INODE \
+        TEST_GHD_DIRECT_BODY TEST_GHD_DIRECT_MTIME HOMEBREW_BREW_CURL_GHD_CASK_REQUEST
   export TEST_GHD_VERSION="4.6.4" TEST_CURL_BODY="0123456789ab" \
          TEST_CURL_ETAG='"0123456789abcdef"' TEST_CURL_MTIME="Wed, 01 Jan 2020 00:00:00 GMT"
 }
@@ -631,6 +681,46 @@ path, index = sys.argv[1], int(sys.argv[2])
 rows = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
 call = [row for row in rows if row and row[0] == "add"][index]
 print("tsk_" + hashlib.sha256(call[call.index("--name") + 1].encode()).hexdigest()[:32])
+PY
+}
+add_url() {
+  python3 - "$TEST_GHD_CALLS" "$1" <<'PY'
+import json, sys
+path, index = sys.argv[1], int(sys.argv[2])
+rows = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+call = [row for row in rows if row and row[0] == "add"][index]
+print(next(argument for argument in call[1:] if not argument.startswith("-")))
+PY
+}
+add_headers() {
+  python3 - "$TEST_GHD_CALLS" "$1" <<'PY'
+import json, sys
+path, index = sys.argv[1], int(sys.argv[2])
+rows = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
+call = [row for row in rows if row and row[0] == "add"][index]
+print("\n".join(call[i + 1] for i, argument in enumerate(call[:-1])
+                if argument in ("-H", "--header")))
+PY
+}
+# cask_request <declared-url> <resolved-url> <absolute-output> [headers-json] [size] [mtime]
+cask_request() {
+  python3 - "$@" <<'PY'
+import json, sys
+url, resolved, output = sys.argv[1:4]
+headers = json.loads(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else {}
+request = {"version": 1, "url": url, "headers": headers,
+           "resolved_url": resolved, "output": output}
+if len(sys.argv) > 5 and sys.argv[5]:
+    request["size"] = int(sys.argv[5])
+if len(sys.argv) > 6 and sys.argv[6]:
+    request["mtime"] = sys.argv[6]
+print(json.dumps(request))
+PY
+}
+inode_of() {
+  python3 - "$1" <<'PY'
+import os, sys
+print(os.stat(sys.argv[1]).st_ino)
 PY
 }
 count() { python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if l.strip()))' "$TEST_GHD_CALLS"; }
@@ -1506,6 +1596,485 @@ else
   pend "the default macOS ruby is available for the wait cleanup path"
 fi
 
+
+# ===========================================================================
+# 7. A cask body request carries the declared original HTTPS URL directly to
+#    Ghost. The URL is never inferred from the resolved URL or the file name.
+# ===========================================================================
+export TEST_PRIVATE_HOME="$fixture/home"
+mkdir -p "$TEST_PRIVATE_HOME"
+preset_dir="$TEST_PRIVATE_HOME/Library/Application Support/GhostDownloader"
+mkdir -p "$preset_dir"
+write_preset() { printf '%s\n' "$1" >"$preset_dir/UserConfig.json"; }
+# Production is conservative: no UserConfig or no presets means relay. Every
+# direct case starts from one synthetic empty-header preset.
+write_preset '{"Network":{"HeadersPresets":[{"headers":{}}],"CurrentHeadersPreset":0}}'
+declared='https://downloads.example.test/releases/pkg%20one.dmg?download=1#section'
+resolved='https://cdn.example.test/pkg-one.dmg'
+out="$fixture/out/pkg one.incomplete"
+
+reset
+export TEST_GHD_ADD_MODE=direct TEST_GHD_INODE="$fixture/log/direct.inode"
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$declared" "$resolved" "$out" '{"accept":"application/octet-stream"}' 12 'Wed, 01 Jan 2020 00:00:00 GMT')"
+run_shim "$out" "$resolved" --header "Accept: application/octet-stream"
+check "cask direct: the download exits 0" '[ "$status" -eq 0 ]'
+check "cask direct: exactly one ghd add and one wait" \
+      '[ "$(add_count)" -eq 1 ] && [ "$(wait_count)" -eq 1 ]'
+check "cask direct: add received the declared URL verbatim" \
+      '[ "$(add_url 0)" = "$declared" ]'
+check "cask direct: add kept the absolute output directory" \
+      '[ "$(add_arg 0 --folder)" = "$fixture/out" ]'
+check "cask direct: add kept the original .incomplete basename" \
+      '[ "$(add_arg 0 --name)" = "pkg one.incomplete" ]'
+check "cask direct: wait used the ID add returned" \
+      '[ "$(wait_ids 0)" = "$(add_task_id 0)" ]'
+check "cask direct: no JSON header block was passed to ghd" \
+      '! grep -q -- "--headers" "$TEST_GHD_CALLS"'
+if python3 - "$TEST_GHD_CALLS" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+call = [row for row in rows if row and row[0] == "add"][0]
+fields = [call[i + 1] for i, argument in enumerate(call[:-1]) if argument in ("-H", "--header")]
+parsed = {}
+for field in fields:
+    name, _, value = field.partition(":")
+    parsed[name.strip().lower()] = value.strip()
+assert parsed.get("accept") == "application/octet-stream", fields
+PY
+then ok "cask direct: the public Accept header reached ghd as --header"
+else bad "cask direct: the public header was not passed as --header"
+fi
+check "cask direct: the adapter never ran native curl or a relay" \
+      '[ "$(curl_events)" -eq 0 ] && ! grep -q "relay=" "$fixture/log/backend.log"'
+check "cask direct: the backend classifies the transfer as the original URL" \
+      'grep -qx "curl-ghd: transport=original-url" "$fixture/log/backend.log" && grep -q "outcome=published" "$fixture/log/backend.log"'
+check "cask direct: the declared file is published intact" \
+      '[ "$(cat "$out")" = "0123456789ab" ]'
+check "cask direct: Ghost kept the target inode" \
+      '[ "$(inode_of "$out")" = "$(cat "$fixture/log/direct.inode")" ]'
+check "cask direct: the requested mtime is preserved" \
+      'python3 -c "import os,sys; sys.exit(0 if int(os.stat(sys.argv[1]).st_mtime) == 1577836800 else 1)" "$out"'
+check "cask direct: the benign query and fragment never reach the log" \
+      '! grep -q "download=1\|section" "$fixture/log/backend.log" 2>/dev/null'
+
+# The production preset reader uses the real account home. These tests inject
+# a private home through Etc/Dir doubles, so a real GUI preset is never read.
+
+reset
+export TEST_GHD_ADD_MODE=direct
+write_preset '{"Network":{"HeadersPresets":[{"headers":{"Accept":"*/*"}}],"CurrentHeadersPreset":0}}'
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$declared" "$resolved" "$out" '{"accept":"application/octet-stream"}' 12)"
+run_shim "$out" "$resolved" --header "Accept: application/octet-stream"
+check "cask preset: a safe private preset still allows the direct path" \
+      '[ "$status" -eq 0 ] && [ "$(add_url 0)" = "$declared" ]'
+check "cask preset: the preset is neutralized and recorded" \
+      'grep -q "preset=neutralized" "$fixture/log/backend.log" && grep -q "transport=original-url" "$fixture/log/backend.log"'
+if python3 - "$TEST_GHD_CALLS" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+call = [row for row in rows if row and row[0] == "add"][0]
+fields = [call[i + 1] for i, argument in enumerate(call[:-1]) if argument in ("-H", "--header")]
+values = {}
+for field in fields:
+    name, _, value = field.partition(":")
+    values[name.strip().lower()] = value.strip()
+assert values.get("accept") == "application/octet-stream", fields
+PY
+then ok "cask preset: the actual public header replaced the preset value"
+else bad "cask preset: the preset value survived into ghd"
+fi
+
+for preset_case in unsafe duplicate malformed; do
+  reset
+  case $preset_case in
+    unsafe)
+      write_preset '{"Network":{"HeadersPresets":[{"headers":{"Authorization":"Bearer syntheticPresetToken"}}],"CurrentHeadersPreset":0}}'
+      label="cask preset: an unsafe preset"
+      leak='syntheticPresetToken'
+      ;;
+    duplicate)
+      write_preset '{"Network":{"HeadersPresets":[{"headers":{"Accept":"one","accept":"two"}}],"CurrentHeadersPreset":0}}'
+      label="cask preset: case-duplicate preset keys"
+      leak='nothing-to-leak'
+      ;;
+    malformed)
+      write_preset '{"Network":'
+      label="cask preset: malformed preset JSON"
+      leak='nothing-to-leak'
+      ;;
+  esac
+  export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$declared" "$resolved" "$out")"
+  run_shim "$out" "$resolved"
+  check "$label keeps the relay path" \
+        '[ "$status" -eq 0 ] && case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
+  check "$label is never classified as a direct transfer" \
+        '! grep -q "transport=original-url" "$fixture/log/backend.log"'
+  check "$label leaks no preset value" \
+        '! grep -q "$leak" "$TEST_GHD_CALLS" && ! grep -q "$leak" "$fixture/log/backend.log" 2>/dev/null'
+done
+
+reset
+ln -s /dev/null "$preset_dir/UserConfig.json"
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$declared" "$resolved" "$out")"
+run_shim "$out" "$resolved"
+check "cask preset: a symlinked private config keeps the relay path" \
+      '[ "$status" -eq 0 ] && case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
+write_preset '{"Network":{"HeadersPresets":[{"headers":{}}],"CurrentHeadersPreset":0}}'
+
+reset
+rm -f "$preset_dir/UserConfig.json"
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$declared" "$resolved" "$out")"
+run_shim "$out" "$resolved"
+check "cask preset: a missing private config keeps the relay path" \
+      '[ "$status" -eq 0 ] && case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
+check "cask preset: a missing private config is never direct" \
+      '! grep -q "transport=original-url" "$fixture/log/backend.log"'
+write_preset '{"Network":{"HeadersPresets":[{"headers":{}}],"CurrentHeadersPreset":0}}'
+
+# A relative output path is resolved against the caller's cwd; the original
+# file name, including a space and .incomplete, is the last path component.
+reset
+export TEST_GHD_ADD_MODE=direct
+mkdir -p "$fixture/relative dir"
+out_rel="relative dir/space name.incomplete"
+old_cwd=$PWD
+cd "$fixture"
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$declared" "$resolved" "$fixture/$out_rel")"
+run_shim "$out_rel" "$resolved"
+cd "$old_cwd"
+check "cask direct relative path: the download exits 0" '[ "$status" -eq 0 ]'
+check "cask direct relative path: the absolute folder is the caller's cwd directory" \
+      '[ "$(add_arg 0 --folder)" = "$fixture/relative dir" ]'
+check "cask direct relative path: the basename keeps the space" \
+      '[ "$(add_arg 0 --name)" = "space name.incomplete" ]'
+check "cask direct relative path: the file exists below the cwd" \
+      '[ -f "$fixture/$out_rel" ]'
+
+# Two concurrent direct requests must not swap URLs, directories or task IDs.
+reset
+export TEST_GHD_ADD_MODE=direct
+paired_url_a='https://downloads.example.test/a.bin?download=1#one'
+paired_url_b='https://downloads.example.test/b.bin?raw=true#two'
+paired_res_a='https://cdn.example.test/a.bin'
+paired_res_b='https://cdn.example.test/b.bin'
+(
+  export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$paired_url_a" "$paired_res_a" "$fixture/out/one.bin")"
+  run_shim "$fixture/out/one.bin" "$paired_res_a"
+) &
+first=$!
+(
+  export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$paired_url_b" "$paired_res_b" "$fixture/out/two.bin")"
+  run_shim "$fixture/out/two.bin" "$paired_res_b"
+) &
+second=$!
+wait "$first"; first_status=$?
+wait "$second"; second_status=$?
+check "cask direct concurrency: both downloads exit 0" \
+      '[ "$first_status" -eq 0 ] && [ "$second_status" -eq 0 ]'
+if python3 - "$TEST_GHD_CALLS" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+adds = [row for row in rows if row and row[0] == "add"]
+waits = [row for row in rows if row and row[0] == "wait"]
+urls = {row[row.index("--name") + 1]: row[1] for row in adds}
+assert urls == {"one.bin": "https://downloads.example.test/a.bin?download=1#one",
+                "two.bin": "https://downloads.example.test/b.bin?raw=true#two"}, urls
+assert len(waits) == 2, waits
+PY
+then ok "cask direct concurrency: each add kept its own declared URL and name"
+else bad "cask direct concurrency: declared URLs or names crossed"
+fi
+check "cask direct concurrency: neither request ran native curl" '[ "$(curl_events)" -eq 0 ]'
+
+# Any request the bridge cannot prove equivalent still uses the relay path.
+# The declared and resolved URLs deliberately differ in each relay guard.
+guard_declared='https://downloads.example.test/guard.bin?download=1#part'
+guard_resolved='https://cdn.example.test/guard.bin'
+guard_output="$fixture/out/guard.incomplete"
+
+relay_guard() {
+  local label="$1"; shift
+  reset
+  export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$guard_declared" "$guard_resolved" "$guard_output")"
+  run_shim "$guard_output" "$guard_resolved" "$@"
+  check "$label: the download still exits 0" '[ "$status" -eq 0 ]'
+  check "$label: ghd received the loopback relay URL" \
+        'case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
+  check "$label: the backend did not classify an original-URL transfer" \
+        '! grep -q "transport=original-url" "$fixture/log/backend.log"'
+}
+
+relay_guard "cask guard: duplicate public headers" --header "Accept: one" --header "Accept: two"
+relay_guard "cask guard: cookie state" --cookie "session=syntheticGuard"
+reset
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$guard_declared" "$guard_resolved" "$guard_output")"
+run_shim "$guard_output" "$guard_resolved" --proto-redir "=http"
+check "cask guard: a custom redirect policy falls back to curl" \
+      '[ "$(add_count)" -eq 0 ] && grep -q "^curl " "$TEST_EVENTS"'
+check "cask guard: a custom redirect policy never becomes a direct task" \
+      '! grep -q "transport=original-url" "$fixture/log/backend.log"'
+
+# An env request that does not match the actual curl arguments is ignored.
+reset
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$guard_declared" 'https://cdn.example.test/different.bin' "$guard_output")"
+run_shim "$guard_output" "$guard_resolved"
+check "cask guard: a different resolved URL stays on the relay" \
+      '[ "$status" -eq 0 ] && case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
+
+reset
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$guard_declared" "$guard_resolved" "$fixture/out/different.incomplete")"
+run_shim "$guard_output" "$guard_resolved"
+check "cask guard: a different output path stays on the relay" \
+      '[ "$status" -eq 0 ] && case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
+
+# Sensitive declared URLs and headers never become a direct task.
+reset
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request 'https://downloads.example.test/s.bin?X-Amz-Signature=syntheticGuardSig' "$guard_resolved" "$guard_output")"
+run_shim "$guard_output" "$guard_resolved"
+check "cask guard: a signed declared URL stays on the relay" \
+      '[ "$status" -eq 0 ] && case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
+check "cask guard: the signed value never reaches a ghd call" \
+      '! grep -q "syntheticGuardSig" "$TEST_GHD_CALLS"'
+
+reset
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request 'https://syntheticUser:syntheticPass@downloads.example.test/u.bin' "$guard_resolved" "$guard_output")"
+run_shim "$guard_output" "$guard_resolved"
+check "cask guard: declared userinfo stays on the relay" \
+      '[ "$status" -eq 0 ] && case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
+check "cask guard: declared userinfo never reaches a ghd call" \
+      '! grep -q "syntheticUser\|syntheticPass" "$TEST_GHD_CALLS"'
+
+# Formulas, HEAD probes, resumes and stdin never mark a direct request.
+reset
+run_shim "$guard_output" "$guard_resolved"
+check "cask guard: a formula-shaped request without the bridge uses the relay" \
+      'case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
+
+reset
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$guard_declared" "$guard_resolved" "$guard_output")"
+"$shim" --disable --cookie /dev/null --globoff --fail --silent --head \
+        --output "$guard_output" --location "$guard_resolved" >/dev/null 2>&1
+status=$?
+check "cask guard: a HEAD request falls back to curl" '[ "$(add_count)" -eq 0 ] && grep -q "^curl " "$TEST_EVENTS"'
+
+reset
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$guard_declared" "$guard_resolved" "$guard_output")"
+run_shim "$guard_output" "$guard_resolved" --continue-at 5
+check "cask guard: a resumed request falls back to curl" '[ "$(add_count)" -eq 0 ] && grep -q "^curl " "$TEST_EVENTS"'
+
+reset
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$guard_declared" "$guard_resolved" "$guard_output")"
+printf 'X-Extra: syntheticStdin\n' >"$fixture/log/stdin.headers"
+run_shim "$guard_output" "$guard_resolved" --header "@-" <"$fixture/log/stdin.headers"
+check "cask guard: a stdin header block stays on the relay" \
+      '[ "$status" -eq 0 ] && case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
+
+# Malformed bridge JSON is ignored rather than trusted.
+reset
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST='not-json'
+run_shim "$guard_output" "$guard_resolved"
+check "cask guard: malformed bridge JSON stays on the relay" \
+      '[ "$status" -eq 0 ] && case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
+
+# Failures after Ghost has been handed the original URL are final: nonzero,
+# no second download and no silent switch to curl.
+direct_failure() {
+  local label="$1" mode="$2"; shift 2
+  reset
+  export TEST_GHD_ADD_MODE="$mode"
+  export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$declared" "$resolved" "$out" '' 12)"
+  run_shim "$out" "$resolved"
+  check "$label exits nonzero" '[ "$status" -ne 0 ]'
+  check "$label never starts a second native download" '[ "$(curl_events)" -eq 0 ]'
+  check "$label publishes no successful target" '[ ! -e "$out" ] || [ "$status" -ne 0 ]'
+}
+
+direct_failure "cask direct add failure" direct-fail
+direct_failure "cask direct missing name" direct-missing-name
+direct_failure "cask direct renamed target" direct-renamed
+direct_failure "cask direct size mismatch" direct-size
+
+reset
+export TEST_GHD_ADD_MODE=direct TEST_GHD_WAIT_MODE=fail
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$declared" "$resolved" "$out" '' 12)"
+run_shim "$out" "$resolved"
+check "cask direct wait failure exits nonzero" '[ "$status" -ne 0 ]'
+check "cask direct wait failure keeps exactly one task and no curl" \
+      '[ "$(add_count)" -eq 1 ] && [ "$(curl_events)" -eq 0 ]'
+check "cask direct wait failure records the wait reason" \
+      'grep -q "reason=ghd-wait" "$fixture/log/backend.log"'
+
+reset
+export TEST_GHD_ADD_MODE=direct-no-write
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$declared" "$resolved" "$out" '' 12)"
+run_shim "$out" "$resolved"
+check "cask direct: a task that wrote nothing exits nonzero" '[ "$status" -ne 0 ]'
+check "cask direct: a task that wrote nothing never starts a second download" \
+      '[ "$(curl_events)" -eq 0 ]'
+
+# ===========================================================================
+# 8. The Homebrew bridge derives the direct request from the cask body only.
+#    A synthetic cask supplies both the declared and a different resolved URL.
+# ===========================================================================
+cat >"$fixture/bridge-harness.rb" <<'RUBY'
+require "json"
+require "tmpdir"
+
+root = ENV.fetch("TEST_ADAPTER_ROOT")
+require File.join(root, "libexec", "homebrew-compat")
+
+module Cask
+  class Download
+    attr_accessor :fake_cask, :fake_checksum, :fake_strategy
+
+    def cask
+      @fake_cask
+    end
+
+    def checksum
+      @fake_checksum
+    end
+
+    def downloader
+      @fake_strategy
+    end
+  end
+end
+
+FakeUrl = Struct.new(:text, :specs) do
+  def to_s
+    text
+  end
+end
+
+class CurlDownloadStrategy
+  attr_accessor :args, :calls, :input
+
+  def initialize(path)
+    @path = path
+    @calls = []
+  end
+
+  def temporary_path
+    @path
+  end
+
+  def curl_executable
+    "/usr/bin/curl"
+  end
+
+  def _fetch(url:, resolved_url:, timeout:)
+    chosen = args || ["--disable", "--location", "--output", @path, resolved_url]
+    system_command(curl_executable, args: chosen, env: {}, input: input || "")
+  end
+
+  def system_command(executable, args: [], env: {}, **options)
+    @calls << [args.map(&:to_s), env, options]
+    true
+  end
+end
+
+class CustomStrategy < CurlDownloadStrategy
+end
+
+module Utils
+  module Curl
+    def self.curl_path
+      ENV["TEST_CURL_PATH"] || File.join(ENV.fetch("TEST_ADAPTER_ROOT"), "libexec", "curl-ghd")
+    end
+  end
+end
+
+Cask::Download.prepend(BrewCurlGhd::CaskRequest)
+
+def emit(name, ok, detail = nil)
+  puts ["CASE", name, ok ? "PASS" : "FAIL", detail].compact.join(" ")
+end
+
+def run_case(name, declared, resolved, expected:, checksum: "a" * 64, specs: {},
+             args: nil, input: "", existing: false, fetch_url: nil, custom: false)
+  Dir.mktmpdir("bridge-") do |directory|
+    path = File.join(directory, "target.incomplete")
+    File.write(path, "x") if existing
+    download = Cask::Download.new
+    download.fake_cask = Struct.new(:url).new(FakeUrl.new(declared, specs))
+    download.fake_checksum = checksum
+    strategy = (custom ? CustomStrategy : CurlDownloadStrategy).new(path)
+    strategy.input = input
+    download.fake_strategy = strategy
+    selected = download.downloader
+    selected.args = args if args && selected.respond_to?(:args=)
+    begin
+      selected.send(:_fetch, url: fetch_url || declared, resolved_url: resolved, timeout: 1)
+    rescue StandardError
+      nil
+    end
+    call = strategy.calls.first
+    raw = call && call[1]["HOMEBREW_BREW_CURL_GHD_CASK_REQUEST"]
+    request = raw && JSON.parse(raw)
+    detail = request ? request.reject { |key, _| key == "headers" }.inspect : "no request"
+    if expected
+      ok = !request.nil? && request["version"] == 1 && request["url"] == declared &&
+           request["resolved_url"] == resolved &&
+           request["output"] == File.join(File.realpath(directory), File.basename(path))
+      if ok && expected.is_a?(Hash) && expected.key?(:headers)
+        ok = request["headers"] == expected[:headers]
+      end
+    else
+      ok = request.nil?
+    end
+    emit(name, ok, detail)
+  end
+end
+
+benign = "https://downloads.example.test/assets/app.dmg?download=1#section"
+cdn = "https://cdn.example.test/app.dmg"
+
+run_case("bridge declares the original URL verbatim", benign, cdn, expected: true)
+run_case("bridge allows a different resolved URL", benign, cdn, expected: true)
+run_case("bridge carries public headers",
+         benign, cdn,
+         expected: { headers: { "accept-language" => "en", "user-agent" => "synthetic/1" } },
+         specs: { headers: ["Accept-Language: en", "User-Agent: synthetic/1"] })
+run_case("bridge rejects a missing checksum", benign, cdn, expected: false, checksum: nil)
+run_case("bridge rejects a signed query", "https://downloads.example.test/a.dmg?X-Amz-Signature=s", cdn, expected: false)
+run_case("bridge rejects userinfo", "https://user:pass@downloads.example.test/a.dmg", cdn, expected: false)
+run_case("bridge rejects an authentication fragment",
+         "https://downloads.example.test/a.dmg#auth=1", cdn, expected: false)
+run_case("bridge rejects a custom downloader strategy", benign, cdn, expected: false, custom: true)
+run_case("bridge rejects duplicate public headers", benign, cdn, expected: false,
+         specs: { headers: ["Accept: one", "Accept: two"] })
+run_case("bridge rejects a sensitive header", benign, cdn, expected: false,
+         specs: { headers: ["Authorization: Bearer synthetic"] })
+run_case("bridge ignores another resource's URL", benign, cdn, expected: false,
+         fetch_url: "https://downloads.example.test/other.dmg")
+run_case("bridge ignores a different final argument", benign, cdn, expected: false,
+         args: ["--disable", "--location", "--output", "/tmp/elsewhere", cdn])
+run_case("bridge ignores a HEAD probe", benign, cdn, expected: false,
+         args: ["--disable", "--location", "--head", "--output", "x", cdn])
+run_case("bridge ignores resume state", benign, cdn, expected: false,
+         args: ["--disable", "--location", "--continue-at", "4", "--output", "x", cdn])
+run_case("bridge ignores stdin input", benign, cdn, expected: false, input: "payload")
+run_case("bridge ignores an existing output", benign, cdn, expected: false, existing: true)
+run_case("bridge rejects plain HTTP", "http://downloads.example.test/a.dmg", cdn, expected: false)
+
+RUBY
+
+bridge_out="$fixture/log/bridge.txt"
+if TEST_ADAPTER_ROOT="$repo" /usr/bin/ruby "$fixture/bridge-harness.rb" >"$bridge_out" 2>&1; then
+  if grep -q '^CASE ' "$bridge_out"; then
+    while IFS= read -r line; do
+      case "$line" in
+        "CASE "*" PASS"*) ok "${line#CASE }" ;;
+        "CASE "*" FAIL"*) bad "${line#CASE }" ;;
+      esac
+    done <"$bridge_out"
+  else
+    bad "bridge harness produced no cases"
+  fi
+else
+  bad "bridge harness exited nonzero: $(tail -1 "$bridge_out")"
+fi
 # ===========================================================================
 # Summary
 # ===========================================================================
