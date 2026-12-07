@@ -4,6 +4,9 @@
 Run with an existing Ghost Downloader GUI and ghd on PATH. The witness checks
 that the same GUI serves every command. Runs use Homebrew's default sandbox.
 Use --offline for the simulated tests, or --keep to retain the full run logs.
+--candidate overlays the work-tree adapter on the 0.1.0 install and then runs
+`brew fetch --cask godot`; --brew-prefix reuses an existing isolated Homebrew
+instead of cloning the host. Command logs redact signed URLs and credentials.
 BREW_CURL_GHD_TEST_ROOT overrides the checkout's Git directory for scratch data.
 """
 from __future__ import annotations
@@ -20,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 GIT = "/usr/bin/git"
@@ -89,6 +93,11 @@ begin
   end
   verify_app(root, trace, operation, 'after', config.fetch('pid'))
   if status.success? && %w[add wait].include?(operation)
+    if operation == 'add'
+      folder = ARGV.fetch(ARGV.index('--folder') + 1)
+      name = ARGV.fetch(ARGV.index('--name') + 1)
+      emit(trace, "ghd add target #{folder}/#{name}")
+    end
     id = operation == 'add' ? JSON.parse(output).fetch('result').first.fetch('taskId') : ARGV.fetch(1)
     raise 'Unexpected task ID' unless id.match?(/\Atsk_[A-Za-z0-9_-]+\z/)
     emit(trace, "ghd #{operation} done #{id}")
@@ -134,11 +143,51 @@ def resolve_git(*args):
     return subprocess.check_output([GIT, "-C", str(ROOT), *args], text=True).strip()
 
 
+# Homebrew output and command logs may contain a signed cask URL. For every
+# HTTP(S) URL keep only the public host, path and query parameter names: all
+# values (including unknown keys) and the whole userinfo are removed.
+URL_PATTERN = re.compile(r"https?://[^\s\"'<>]+")
+SENSITIVE = (
+    (re.compile(r"(?i)([?&](?:x-amz-|sig|jwt|sp|sv|se|signature|token|expires|key|policy)[A-Za-z0-9_-]*=)[^&\s\"']+"),
+     r"\1<redacted>"),
+    (re.compile(r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie)(:\s*)[^\r\n\"']+"),
+     r"\1\2<redacted>"),
+)
+
+
+def public_url(match):
+    raw = match.group(0)
+    try:
+        parts = urlsplit(raw)
+        host = parts.hostname or "<redacted-host>"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        names = [name for name, _ in parse_qsl(parts.query, keep_blank_values=True)]
+        return urlunsplit((parts.scheme, netloc, parts.path, "&".join(names), ""))
+    except ValueError:
+        return "<redacted-url>"
+
+
+def sanitize(text):
+    text = URL_PATTERN.sub(public_url, text)
+    for pattern, replacement in SENSITIVE:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def clip(text, limit=12000):
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return f"{text[:half]}\n... [{len(text) - limit} bytes omitted] ...\n{text[-half:]}"
+
 class Environment:
-    def __init__(self, root, report):
+    def __init__(self, root, report, prefix=None, api_cache=None):
+        self.api_cache = Path(api_cache).resolve() if api_cache else None
         self.root = root
         self.report = report
-        self.prefix = root / "prefix"
+        self.external_prefix = prefix is not None
+        self.prefix = Path(prefix).resolve() if prefix else root / "prefix"
+        self.host_repository = None
         self.source = root / "source.git"
         self.cache = root / "cache"
         self.trace = root / "trace.log"
@@ -172,21 +221,22 @@ class Environment:
     def run(self, *args, timeout=600):
         argv = list(map(str, args))
         with self.command_log.open("a", encoding="utf-8") as log:
-            print(f"$ {shlex.join(argv)}", file=log, flush=True)
+            print(f"$ {sanitize(shlex.join(argv))}", file=log, flush=True)
             result = subprocess.run(argv, env=self.env, timeout=timeout, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            print(result.stdout, file=log, end="" if result.stdout.endswith("\n") else "\n")
+            output = clip(sanitize(result.stdout))
+            print(output, file=log, end="" if output.endswith("\n") else "\n")
             print(f"exit {result.returncode}", file=log)
         if result.returncode:
-            tail = "\n".join(result.stdout.splitlines()[-12:])
-            raise CheckFailed(f"{shlex.join(argv)} exited {result.returncode}\n{tail}")
+            tail = "\n".join(sanitize(result.stdout).splitlines()[-12:])
+            raise CheckFailed(f"{sanitize(shlex.join(argv))} exited {result.returncode}\n{tail}")
         return result.stdout.strip()
 
-    def brew(self, *args):
-        return self.run(self.brew_bin, *args)
+    def brew(self, *args, timeout=600):
+        return self.run(self.brew_bin, *args, timeout=timeout)
 
-    def control(self, *args):
-        return self.run(self.control_bin, *args)
+    def control(self, *args, timeout=600):
+        return self.run(self.control_bin, *args, timeout=timeout)
 
     def gui_pid(self):
         return self.run("/usr/bin/osascript", "-l", "JavaScript", self.pid_script, timeout=15)
@@ -217,31 +267,49 @@ class Environment:
         mirrored = self.run(GIT, "--git-dir", self.source, "rev-parse", f"refs/tags/{tag}^{{commit}}")
         self.report.require("the local Git mirror preserves the frozen source tag", mirrored == source)
 
-        installed = Path(self.run(brew, "--repository"))
-        self.run(GIT, "clone", "--shared", "--quiet", installed, self.prefix)
+        installed = Path(self.run(brew, "--repository")).resolve()
+        self.host_repository = installed
         vendor = Path("Library/Homebrew/vendor")
+        if self.external_prefix:
+            self.report.require("candidate prefix is not the host Homebrew",
+                                self.prefix != installed)
+            self.report.require("candidate prefix is a Homebrew checkout",
+                                (self.prefix / "Library/Homebrew").is_dir())
+        else:
+            self.run(GIT, "clone", "--shared", "--quiet", installed, self.prefix)
+            for name in ("bundle", "portable-ruby"):
+                original = installed / vendor / name
+                target = self.prefix / vendor / name
+                if original.is_dir():
+                    if target.is_symlink():
+                        target.unlink()
+                    elif target.exists():
+                        shutil.rmtree(target)
+                    current = original / "current"
+                    if name == "portable-ruby" and current.is_symlink():
+                        # Homebrew checks that current and the expected version are
+                        # the same inode. Recreate the link entirely in the copy.
+                        version = current.resolve().relative_to(original.resolve())
+                        shutil.copytree(original, target, ignore=lambda directory, names:
+                                        {"current"} if Path(directory) == original else set())
+                        (target / "current").symlink_to(version, target_is_directory=True)
+                    else:
+                        shutil.copytree(original, target)
+        # The same verified Portable Ruby and developer bundle must serve both
+        # prefixes; never let the copy download or select another version.
         for name in ("bundle", "portable-ruby"):
-            original = installed / vendor / name
-            target = self.prefix / vendor / name
-            if original.is_dir():
-                if target.is_symlink():
-                    target.unlink()
-                elif target.exists():
-                    shutil.rmtree(target)
-                current = original / "current"
-                if name == "portable-ruby" and current.is_symlink():
-                    # Homebrew checks that current and the expected version are
-                    # the same inode. Recreate the link entirely in the copy.
-                    version = current.resolve().relative_to(original.resolve())
-                    shutil.copytree(original, target, ignore=lambda directory, names:
-                                    {"current"} if Path(directory) == original else set())
-                    (target / "current").symlink_to(version, target_is_directory=True)
-                else:
-                    shutil.copytree(original, target)
+            self.report.require(f"isolated {name} comes from the host Homebrew",
+                                (self.prefix / vendor / name).is_dir())
         expected_ruby = (self.prefix / vendor / "portable-ruby-version").read_text().strip()
         isolated_ruby = self.prefix / vendor / "portable-ruby"
         self.report.require(f"isolated Portable Ruby current selects {expected_ruby}",
                             (isolated_ruby / "current").samefile(isolated_ruby / expected_ruby))
+        host_ruby = (installed / vendor / "portable-ruby-version").read_text().strip()
+        self.report.require("the host and isolated Portable Ruby versions agree",
+                            host_ruby == expected_ruby)
+        self.report.require("the host and isolated developer bundle are both present",
+                            (installed / vendor / "bundle").is_dir()
+                            and (self.prefix / vendor / "bundle").is_dir())
         self.report.record("PASS", f"disposable prefix runs {self.brew('--version').splitlines()[0]}")
 
         git_shim = self.prefix / "opt/git/bin/git"
@@ -273,6 +341,103 @@ class Environment:
             self.report.require(f"installed bytes match the source tag: {relative}",
                                 (installed / relative).read_bytes() == original)
 
+
+    def install_candidate(self):
+        formula = (ROOT / "Formula/brew-curl-ghd.rb").read_text()
+        self.report.require("the public Formula still names version 0.1.0",
+                            re.search(r'version "0\.1\.0"', formula) is not None)
+        self.report.require("the public Formula still names the v0.1.0 tag",
+                            re.search(r'tag:\s+"v0\.1\.0"', formula) is not None)
+        installed = Path(self.brew("--prefix", ADAPTER))
+        self.report.require("the stable install is version 0.1.0", installed.name == "0.1.0")
+        for relative in RUNTIME:
+            source = ROOT / relative
+            target = installed / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            if relative.startswith(("bin/", "libexec/")):
+                target.chmod(0o755)
+            self.report.require(f"candidate work file is deployed: {relative}",
+                                target.read_bytes() == source.read_bytes())
+        self.report.record("PASS", "work-tree candidate overlaid after the 0.1.0 install")
+
+    def godot_cask(self):
+        saved = self.env.pop("HOMEBREW_NO_INSTALL_FROM_API", None)
+        try:
+            raw = self.brew("info", "--json=v2", "--cask", "godot", timeout=300)
+        finally:
+            if saved is not None:
+                self.env["HOMEBREW_NO_INSTALL_FROM_API"] = saved
+        cask = json.loads(raw)["casks"][0]
+        digest = cask.get("sha256")
+        if isinstance(digest, list):
+            digest = digest[0]
+        return str(cask.get("version")), str(digest)
+
+    def seed_godot_cache(self):
+        self.cache = self.root / "cache-godot"
+        self.cache.mkdir()
+        self.env["HOMEBREW_CACHE"] = str(self.cache)
+        if not self.api_cache:
+            return
+        source = self.api_cache
+        try:
+            if source.is_file():
+                internal = self.cache / "api/internal"
+                internal.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, internal / source.name)
+            elif (source / "api").is_dir():
+                shutil.copytree(source / "api", self.cache / "api", dirs_exist_ok=True)
+            elif source.is_dir() and source.name == "internal":
+                shutil.copytree(source, self.cache / "api/internal", dirs_exist_ok=True)
+            else:
+                raise CheckFailed(f"unknown API cache layout: {source}")
+        except OSError as error:
+            raise CheckFailed(f"cannot seed the Homebrew API cache: {error}") from error
+        indexes = list((self.cache / "api/internal").glob("*.jws.json"))
+        self.report.require("the signed Homebrew API index is seeded for the cask",
+                            bool(indexes))
+
+    def verify_godot(self, expected_digest=None):
+        self.seed_godot_cache()
+        version, official = self.godot_cask()
+        self.report.require(f"official Godot cask {version} publishes a SHA-256",
+                            re.fullmatch(r"[0-9a-f]{64}", official) is not None)
+        if expected_digest:
+            self.report.require("the official Godot cask SHA-256 matches the pinned one",
+                                official == expected_digest)
+        saved = self.env.pop("HOMEBREW_NO_INSTALL_FROM_API", None)
+        try:
+            self.control("enable")
+            self.report.require("the candidate is enabled in the isolated save",
+                                "当前选择 Ghost 适配器" in self.control("status"))
+            decisions, trace = self.phase("Godot cask fetch", self.brew, "fetch", "--cask", "godot",
+                                          timeout=1800)
+        finally:
+            self.control("disable")
+            if saved is not None:
+                self.env["HOMEBREW_NO_INSTALL_FROM_API"] = saved
+        self.report.require("the Godot transfer streamed ranges through the relay",
+                            "relay-mode=range" in decisions)
+        self.report.require("the Godot transfer used native upstream ranges",
+                            "relay=upstream-range" in decisions)
+        targets = re.findall(r"^ghd add target (.+)$", trace, re.MULTILINE)
+        self.report.require("the cask transfer handed Ghost exactly one direct target",
+                            len(targets) == 1)
+        target = Path(targets[0])
+        downloads = (self.cache / "downloads").resolve()
+        self.report.require("the cask target parent is the absolute download cache",
+                            target.parent.resolve() == downloads)
+        self.report.require("the cask target keeps Homebrew's .incomplete name",
+                            target.name.endswith(".incomplete"))
+        final = downloads / target.name[: -len(".incomplete")]
+        self.report.require(f"the final Godot artifact exists at {final.name}", final.is_file())
+        self.report.require("the final Godot artifact matches the official cask SHA-256",
+                            sha256(final) == official)
+        logged = self.command_log.read_text(encoding="utf-8")
+        self.report.require("no signed cask value survives in the command log",
+                            re.search(r"(?i)x-amz-signature=(?!<redacted>)", logged) is None
+                            and re.search(r"(?i)(authorization|cookie):\s*(?!<redacted>)", logged) is None)
     def versioned_formula(self, repo, version, filename, digest):
         formula = repo / "Formula/public-asset-probe.rb"
         formula.write_text(f'''class PublicAssetProbe < Formula
@@ -300,13 +465,16 @@ end
         self.versioned_formula(assets, "1.1.0", "LICENSE.Homebrew", UPGRADE_SHA256)
         return self.prefix / "Library/Taps/qa/homebrew-public-assets"
 
-    def phase(self, name, command, *args, private_decision_log=False):
+    def phase(self, name, command, *args, private_decision_log=False, timeout=None):
         log_offsets = [path.stat().st_size for path in (self.decisions, self.trace)]
         for path in (self.decisions, self.trace):
             with path.open("a", encoding="utf-8") as stream:
                 print(f"BEGIN {name}", file=stream)
         print(f"BEGIN {name}", flush=True)
-        command(*args)
+        if timeout is None:
+            command(*args)
+        else:
+            command(*args, timeout=timeout)
         decisions, trace = [path.read_bytes()[offset:].decode(errors="replace")
                             for path, offset in zip((self.decisions, self.trace), log_offsets)]
         adds = re.findall(r"^ghd add done (tsk_[A-Za-z0-9_-]+)$", trace, re.MULTILINE)
@@ -315,6 +483,7 @@ end
                             len(adds) == 1 and waits == adds and "WITNESS ERROR" not in trace
                             and (private_decision_log or decisions.count("backend=ghd outcome=published") == 1))
         self.same_gui(name)
+        return decisions, trace
 
     def cached_digest(self, label, pattern, expected):
         artifacts = sorted(path for path in (self.cache / "downloads").glob(pattern) if path.is_file())
@@ -361,8 +530,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="run only the simulated regression suite")
     parser.add_argument("--keep", action="store_true", help="keep the isolated prefix after success")
+    parser.add_argument("--candidate", action="store_true",
+                        help="overlay the work-tree adapter and verify the Godot cask fetch")
+    parser.add_argument("--brew-prefix", type=Path,
+                        help="reuse an existing isolated Homebrew prefix instead of cloning")
+    parser.add_argument("--godot-sha", help="pin the expected official Godot cask SHA-256")
+    parser.add_argument("--api-cache", type=Path,
+                        default=os.environ.get("BREW_CURL_GHD_API_CACHE"),
+                        help="seed the signed Homebrew API index from this cache path")
     options = parser.parse_args()
     report = Report()
+    sample = ("https://syntheticUser:syntheticPassword@cdn.example.test/asset.dmg"
+              "?sig=syntheticSig&jwt=syntheticJwt&se=syntheticExpires&unknown=syntheticOther")
+    redacted = sanitize(sample)
+    report.require("URL redaction keeps only host, path and query names",
+                   "syntheticUser" not in redacted and "syntheticPassword" not in redacted
+                   and "syntheticSig" not in redacted and "syntheticJwt" not in redacted
+                   and "syntheticExpires" not in redacted and "syntheticOther" not in redacted
+                   and "cdn.example.test/asset.dmg" in redacted
+                   and "sig" in redacted and "jwt" in redacted and "se" in redacted)
     os.umask(0o077)
     scratch = os.environ.get("BREW_CURL_GHD_TEST_ROOT") or resolve_git("rev-parse", "--absolute-git-dir")
     root = Path(tempfile.mkdtemp(prefix="h.", dir=scratch)).resolve()
@@ -380,7 +566,8 @@ def main():
             if sys.platform != "darwin" or not brew or not os.access(ghd, os.X_OK):
                 report.record("SKIP", "real integration requires macOS, brew, ghd and its running GUI")
             else:
-                environment = Environment(root, report)
+                environment = Environment(root, report, prefix=options.brew_prefix,
+                                          api_cache=options.api_cache)
                 pid = environment.gui_pid()
                 if not re.fullmatch(r"[1-9][0-9]*", pid):
                     report.record("SKIP", f"real integration requires exactly one existing Ghost GUI (observed {pid!r})")
@@ -391,8 +578,12 @@ def main():
                     try:
                         source = environment.setup(brew)
                         environment.install_adapter(source)
+                        if options.candidate:
+                            environment.install_candidate()
                         assets = environment.prepare_assets()
                         environment.verify_downloads(assets)
+                        if options.candidate:
+                            environment.verify_godot(options.godot_sha)
                         all_trace = environment.trace.read_text()
                         report.require("all actual ghd command witnesses passed", "WITNESS ERROR" not in all_trace)
                     finally:

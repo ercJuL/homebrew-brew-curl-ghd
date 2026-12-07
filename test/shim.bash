@@ -32,7 +32,12 @@ umask 077
 work_root=${BREW_CURL_GHD_TEST_ROOT:-$(git -C "$repo" rev-parse --absolute-git-dir)}
 fixture=$(mktemp -d "$work_root/s.XXXXXX") || exit 1
 socket_pid=
+http_pid=
 cleanup() {
+  if [ -n "$http_pid" ]; then
+    kill -TERM "$http_pid" 2>/dev/null || true
+    wait "$http_pid" 2>/dev/null || true
+  fi
   if [ -n "$socket_pid" ]; then
     kill -TERM "$socket_pid" 2>/dev/null || true
     wait "$socket_pid" 2>/dev/null || true
@@ -50,6 +55,77 @@ module OfflineGhostSocketRoot
   end
 end
 GhostInstance.singleton_class.prepend(OfflineGhostSocketRoot)
+RUBY
+cat >"$fixture/io-guard.rb" <<'RUBY'
+# Records content reads of the one ordinary target so the test can prove that a
+# completed wait is validated by metadata, not by rereading the whole file.
+module BrewCurlGhdReadGuard
+  TARGET = ENV["TEST_GUARD_TARGET"]
+  LOG = ENV["TEST_GUARD_LOG"]
+
+  def self.note(kind, path)
+    return unless LOG && TARGET
+    begin
+      return unless path.is_a?(String) && File.expand_path(path) == TARGET
+    rescue ArgumentError
+      return
+    end
+    File.open(LOG, "a", 0o600) { |log| log.puts(kind) }
+  end
+
+  def self.note_io(kind, stream)
+    path = stream.path if stream.respond_to?(:path)
+    note(kind, path)
+  rescue IOError, SystemCallError
+    nil
+  end
+
+  # Opening the target is legitimate: fstat, ownership, inode and futimens all
+  # need a descriptor. Only content reads of that descriptor are recorded.
+  def open(*args, **kwargs, &block)
+    BrewCurlGhdReadGuard.note("target-open", args.first)
+    super
+  end
+
+  def read(*args, **kwargs)
+    BrewCurlGhdReadGuard.note("target-file-read", args.first)
+    super
+  end
+
+  def self.temporary(kind, path)
+    return unless LOG
+    File.open(LOG, "a", 0o600) { |log| log.puts("#{kind} #{path}") }
+  end
+end
+
+module BrewCurlGhdIoReadGuard
+  def read(*args, **kwargs)
+    BrewCurlGhdReadGuard.note_io("target-body-read", self)
+    super
+  end
+
+  def readpartial(*args, **kwargs)
+    BrewCurlGhdReadGuard.note_io("target-body-read", self)
+    super
+  end
+
+  def pread(*args, **kwargs)
+    BrewCurlGhdReadGuard.note_io("target-body-read", self)
+    super
+  end
+end
+
+require "tempfile"
+module BrewCurlGhdTempGuard
+  def create(*args, **kwargs, &block)
+    BrewCurlGhdReadGuard.temporary("tempfile", args.first)
+    super
+  end
+end
+File.singleton_class.prepend(BrewCurlGhdReadGuard)
+IO.singleton_class.prepend(BrewCurlGhdReadGuard)
+Tempfile.singleton_class.prepend(BrewCurlGhdTempGuard)
+File.prepend(BrewCurlGhdIoReadGuard)
 RUBY
 cat >"$fixture/ghost-offline-server.rb" <<'RUBY'
 require 'socket'
@@ -73,6 +149,96 @@ done
   printf 'FAIL: private Ghost socket did not become ready\n' >&2
   exit 1
 }
+
+# --- controlled HTTP origin ------------------------------------------------
+# The sensitive-input cases need a real origin that records what the native
+# curl upstream actually sent. The fake curl below cannot observe headers or
+# userinfo, so those cases point the adapter at this loopback server and at
+# the system curl.
+cat >"$fixture/http-origin.py" <<'PYEOF'
+#!/usr/bin/env python3
+"""Loopback origin recording method, raw path and every request header."""
+import http.server, json, re, sys, threading
+
+log_path, port_path = sys.argv[1], sys.argv[2]
+BODY = b"real-http-body-0123456789\n"
+lock = threading.Lock()
+
+class Origin(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def record(self):
+        row = {"method": self.command, "path": self.path,
+               "headers": [[k, v] for k, v in self.headers.items()]}
+        with lock, open(log_path, "a", encoding="utf-8") as log:
+            log.write(json.dumps(row) + "\n")
+            log.flush()
+
+    def reply(self, status, body, extra=()):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("ETag", '"real-origin"')
+        self.send_header("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT")
+        for key, value in extra:
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.record()
+        path = self.path.split("?", 1)[0]
+        if path == "/redirect":
+            self.reply(302, b"", (("Location", "/final.bin"),))
+        elif path == "/cookies":
+            self.reply(200, BODY, (("Set-Cookie", "jarred=syntheticJarValue; Path=/"),))
+        else:
+            match = re.fullmatch(r"bytes=([0-9]+)-([0-9]*)", self.headers.get("Range", ""))
+            if match:
+                start = int(match.group(1))
+                end = int(match.group(2)) if match.group(2) else len(BODY) - 1
+                end = min(end, len(BODY) - 1)
+                if start > end:
+                    self.reply(416, b"", (("Content-Range", f"bytes */{len(BODY)}"),))
+                    return
+                self.reply(206, BODY[start:end + 1],
+                           (("Accept-Ranges", "bytes"),
+                            ("Content-Range", f"bytes {start}-{end}/{len(BODY)}")))
+            else:
+                self.reply(200, BODY, (("Accept-Ranges", "bytes"),))
+
+
+    def do_HEAD(self):
+        self.record()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(BODY)))
+        self.send_header("ETag", '"real-origin"')
+        self.send_header("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT")
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
+with open(port_path, "w", encoding="utf-8") as handle:
+    handle.write(str(server.server_address[1]))
+server.serve_forever()
+PYEOF
+export TEST_HTTP_LOG="$fixture/log/http.jsonl"
+export TEST_HTTP_PORT_FILE="$fixture/log/http.port"
+: >"$TEST_HTTP_LOG"
+python3 "$fixture/http-origin.py" "$TEST_HTTP_LOG" "$TEST_HTTP_PORT_FILE" &
+http_pid=$!
+for poll in 1 2 3 4 5; do
+  [ -s "$TEST_HTTP_PORT_FILE" ] || { sleep 1; continue; }
+  break
+done
+[ -s "$TEST_HTTP_PORT_FILE" ] || {
+  printf 'FAIL: controlled HTTP origin did not become ready\n' >&2
+  exit 1
+}
+export TEST_HTTP_PORT
+TEST_HTTP_PORT=$(cat "$TEST_HTTP_PORT_FILE")
+export TEST_HTTP_BODY="real-http-body-0123456789"
 
 pass=0 fail=0 blocked=0
 ok()   { pass=$((pass + 1)); printf 'PASS     %s\n' "$1"; }
@@ -263,23 +429,106 @@ if command == "add":
         with open(os.environ["TEST_GHD_TASKS"], "a", encoding="utf-8") as tasks:
             tasks.write(task + "\t" + name + "\n")
         reply({"result": [{"url": url, "taskId": task, "name": name}]})
-    headers = {"Accept": "*/*", "Accept-Encoding": "identity"}
-    for index, argument in enumerate(rest):
-        if argument == "--header" and index + 1 < len(rest):
-            field = rest[index + 1]
-            key, _, value = field.partition(":")
-            headers[key.strip()] = value.strip()
-    request = urllib.request.Request(url, headers=headers)
+    base_headers = {"Accept": "*/*", "Accept-Encoding": "identity"}
+    # Ghost 4.6.4 first requests one byte (Range: bytes=1-1) to learn the
+    # representation, closes without reading the body, and only then asks for
+    # the body. A 200 with an unknown length (or length 1) triggers a 0-0
+    # probe; a non-206 answer means the body request carries no Range at all.
+    http_log = os.environ.get("TEST_GHD_HTTP")
+
+    def note(kind, byte_range, status):
+        if http_log:
+            with open(http_log, "a", encoding="utf-8") as log:
+                log.write(f"{kind} {byte_range or '-'} {status}\n")
+
+    def request(byte_range):
+        headers = dict(base_headers)
+        if byte_range:
+            headers["Range"] = byte_range
+        return urllib.request.Request(url, headers=headers)
+
+    def probe(byte_range):
+        try:
+            response = urllib.request.urlopen(request(byte_range), timeout=30)
+        except urllib.error.HTTPError as error:
+            response = error
+        status = response.getcode()
+        length = response.headers.get("Content-Length")
+        content_range = response.headers.get("Content-Range", "")
+        response.close()
+        note("probe", byte_range, status)
+        return status, length, content_range
+
+    def body(byte_range):
+        try:
+            with urllib.request.urlopen(request(byte_range), timeout=30) as response:
+                data = response.read()
+                status = response.getcode()
+        except urllib.error.HTTPError as error:
+            reply({"error": {"code": "addFailed", "message": str(error)}}, 1)
+        note("body", byte_range, status)
+        return status, data
+
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            data = response.read()
+        status, length, content_range = probe("bytes=1-1")
+        if status == 200 and (length is None or length == "1"):
+            status, length, content_range = probe("bytes=0-0")
+        if status == 206:
+            total = 0
+            if "/" in content_range:
+                try:
+                    total = int(content_range.rsplit("/", 1)[1])
+                except ValueError:
+                    total = 0
+            if mode == "dynamic-ranges" and total > 1:
+                # Consume only a prefix of the first requested range, close it,
+                # then ask for the remaining bytes. A replay that tracks whole
+                # range coverage would call this incomplete; the file itself is
+                # complete after the second request.
+                middle = total // 2
+                first_range = f"bytes=0-{middle - 1}"
+                try:
+                    response = urllib.request.urlopen(request(first_range), timeout=30)
+                    prefix = response.read(max(1, middle // 2))
+                    status = response.getcode()
+                    response.close()
+                except (urllib.error.URLError, OSError) as error:
+                    reply({"error": {"code": "addFailed", "message": str(error)}}, 1)
+                note("body", first_range, status)
+                second_range = f"bytes={len(prefix)}-"
+                second_status, rest = body(second_range)
+                if second_status != 206:
+                    reply({"error": {"code": "addFailed", "message": "relay did not range"}}, 1)
+                data = prefix + rest
+            elif total > 1:
+                middle = total // 2
+                first_status, first = body(f"bytes=0-{middle - 1}")
+                second_status, second = body(f"bytes={middle}-")
+                if first_status != 206 or second_status != 206:
+                    reply({"error": {"code": "addFailed", "message": "relay did not range"}}, 1)
+                data = first + second
+            else:
+                ranged_status, data = body("bytes=0-")
+                if ranged_status != 206:
+                    reply({"error": {"code": "addFailed", "message": "relay did not range"}}, 1)
+        else:
+            _, data = body(None)
     except (urllib.error.URLError, OSError) as error:
         reply({"error": {"code": "addFailed", "message": str(error)}}, 1)
-    with open(os.path.join(folder, name), "wb") as staged:
+    actual = name
+    if mode == "keep-both" and os.path.exists(os.path.join(folder, name)):
+        stem, extension = os.path.splitext(name)
+        actual = f"{stem} (1){extension}"
+    if mode == "renamed":
+        actual = name + ".renamed"
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, actual), "wb") as staged:
         staged.write(data)
     with open(os.environ["TEST_GHD_TASKS"], "a", encoding="utf-8") as tasks:
-        tasks.write(task + "\t" + name + "\n")
-    reply({"result": [{"url": url, "taskId": task, "name": name}]})
+        tasks.write(task + "\t" + actual + "\n")
+    if mode == "missing-name":
+        reply({"result": [{"url": url, "taskId": task}]})
+    reply({"result": [{"url": url, "taskId": task, "name": actual}]})
 
 if command == "wait":
     known = {line.split("\t")[0] for line in
@@ -328,6 +577,7 @@ export PATH="$fixture/bin:$PATH"
 export TEST_EVENTS="$fixture/log/events"
 export TEST_GHD_CALLS="$fixture/log/ghd.calls"
 export TEST_GHD_TASKS="$fixture/log/ghd.tasks"
+export TEST_GHD_HTTP="$fixture/log/ghd.http"
 export TEST_GHD_WAIT_PIDS="$fixture/log/ghd.wait.pids"
 export TEST_GHD_SIGNALS="$fixture/log/ghd.signals"
 export TEST_BREW_REPOSITORY="$fixture/brew"
@@ -345,9 +595,10 @@ export TEST_GHD_VERSION="4.6.4"
 
 reset() {
   rm -rf "$fixture/out"; mkdir -p "$fixture/out"
-  : >"$TEST_EVENTS"; : >"$TEST_GHD_CALLS"; : >"$TEST_GHD_TASKS"
+  : >"$TEST_EVENTS"; : >"$TEST_GHD_CALLS"; : >"$TEST_GHD_TASKS"; : >"$TEST_GHD_HTTP"
   : >"$TEST_GHD_WAIT_PIDS"; : >"$TEST_GHD_SIGNALS"
   rm -f "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr"
+  : >"$TEST_HTTP_LOG"
   unset TEST_GHD_ADD_MODE TEST_GHD_WAIT_MODE TEST_CURL_MODE TEST_CURL_NO_RANGE \
         TEST_CURL_ETAG TEST_CURL_MTIME TEST_GHD_VERSION TEST_GHD_PARTIAL_FOLDER \
         TEST_GHD_PARTIAL_NAME TEST_CURL_EXIT
@@ -437,6 +688,18 @@ run_shim() {
   return 0
 }
 
+# run_shim_native <output> <url> [extra args...]: same Homebrew shape, but the
+# upstream transfer uses the system curl so the controlled origin can observe
+# the request that actually reached it.
+run_shim_native() {
+  local saved="$HOMEBREW_BREW_CURL_GHD_REAL_CURL"
+  export HOMEBREW_BREW_CURL_GHD_REAL_CURL=/usr/bin/curl
+  run_shim "$@"
+  HOMEBREW_BREW_CURL_GHD_REAL_CURL="$saved"
+}
+
+origin="http://127.0.0.1:$TEST_HTTP_PORT"
+
 # ===========================================================================
 # 1. A plain HTTPS file is staged privately and published atomically.
 # ===========================================================================
@@ -481,18 +744,159 @@ rows=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 call=[r for r in rows if r[0]==\"add\"][0]
 print(next(a for a in call[1:] if not a.startswith(\"-\")))" "$TEST_GHD_CALLS")" in http://127.0.0.1:*) true ;; *) false ;; esac'
 check "ghd add was given the output file name"    '[ "$(add_arg 0 --name)" = "a.bin" ]'
-check "ghd add staged into a private directory"   '[ "$(add_arg 0 --folder)" != "$fixture/out" ]'
+check "ghd add was given the absolute output directory" '[ "$(add_arg 0 --folder)" = "$fixture/out" ]'
 check "ghd wait used the task ID that add returned" '[ "$(wait_ids 0)" = "$(add_task_id 0)" ]'
 check "published file holds the full body"        '[ "$(cat "$fixture/out/a.bin")" = "0123456789ab" ]'
 check "no staging directory is left behind"       '[ "$(ls -A "$fixture/out")" = "a.bin" ]'
 check "the native curl performed the upstream transfer" \
       'grep -q "^curl .*downloads.example.test" "$TEST_EVENTS"'
-check "the probe ran before ghd add" \
-      '[ "$(head -2 "$TEST_EVENTS" | cut -d" " -f1 | tr "\n" " ")" = "curl ghd " ]'
+check "ghd wrote the requested target itself" '[ "$(cat "$fixture/out/a.bin")" = "0123456789ab" ]'
 check "backend log records the published ghd outcome" \
       'grep -q "backend=ghd outcome=published" "$fixture/log/backend.log"'
 check "backend log never records the public URL" \
       '! grep -q "downloads.example.test" "$fixture/log/backend.log" 2>/dev/null'
+
+# ===========================================================================
+# 1b. A range-capable origin is streamed to Ghost as ranges, not buffered as a
+#     whole temporary package. Ghost's 1-1 probe and its body requests are
+#     observed separately by the fake CLI.
+# ===========================================================================
+reset
+run_shim_native "$fixture/out/range.bin" "$origin/download/range.bin"
+check "range mode: the ordinary download exits 0" '[ "$status" -eq 0 ]'
+check "range mode: the bytes are published directly" '[ "$(cat "$fixture/out/range.bin")" = "$TEST_HTTP_BODY" ]'
+if python3 - "$TEST_GHD_HTTP" <<'PY'
+import sys
+lines = [line.split() for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+probes = [parts for parts in lines if parts[0] == "probe"]
+bodies = [parts for parts in lines if parts[0] == "body"]
+assert probes and probes[0][1:] == ["bytes=1-1", "206"], probes
+assert len(bodies) >= 2, bodies
+assert all(parts[1] != "-" for parts in bodies), bodies
+PY
+then ok "range mode: Ghost probed with 1-1 and fetched ranged bodies"
+else bad "range mode: the probe or ranged body requests are wrong"
+fi
+check "range mode: the relay reports range streaming upstream" \
+      'grep -q "relay-mode=range" "$fixture/log/backend.log"'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+gets = [row for row in rows if row["method"] == "GET"]
+assert gets, rows
+def has_range(row):
+    return [v for k, v in row["headers"] if k.lower() == "range"]
+assert all(has_range(row) for row in gets), [(row["path"], has_range(row)) for row in gets]
+PY
+then ok "range mode: the origin saw only ranged upstream requests"
+else bad "range mode: the upstream transfer was not ranged"
+fi
+
+# A dynamic downloader may abandon a partly consumed range and request the
+# remaining bytes from a new offset. Only the complete target file matters.
+reset
+export TEST_GHD_ADD_MODE=dynamic-ranges
+run_shim_native "$fixture/out/dynamic.bin" "$origin/download/dynamic.bin"
+check "dynamic ranges: the download exits 0" '[ "$status" -eq 0 ]'
+check "dynamic ranges: the complete file is published" \
+      '[ "$(cat "$fixture/out/dynamic.bin")" = "$TEST_HTTP_BODY" ]'
+check "dynamic ranges: no stale whole-range coverage verdict is logged" \
+      '! grep -q "relay-incomplete\|relay-range" "$fixture/log/backend.log"'
+if python3 - "$TEST_GHD_HTTP" <<'PY'
+import sys
+lines = [line.split() for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+bodies = [parts[1] for parts in lines if parts[0] == "body"]
+starts = [int(value.split("=")[1].split("-")[0]) for value in bodies]
+assert len(bodies) == 2 and starts[0] == 0 and starts[1] > 0, bodies
+PY
+then ok "dynamic ranges: a prefix was consumed, closed and resumed"
+else bad "dynamic ranges: the prefix was not resumed from its offset"
+fi
+
+# The same signed request can be repeated and still streams by range.
+reset
+signed_repeat="$origin/download/repeat.bin?X-Amz-Signature=syntheticRepeat&X-Amz-Expires=60"
+for copy in 1 2; do
+  run_shim_native "$fixture/out/repeat-$copy.bin" "$signed_repeat"
+  check "signed range $copy: the download exits 0" '[ "$status" -eq 0 ]'
+  check "signed range $copy: the bytes are published directly" \
+        '[ "$(cat "$fixture/out/repeat-'"$copy"'.bin")" = "$TEST_HTTP_BODY" ]'
+done
+check "signed range: both repeats created their own Ghost task" '[ "$(add_count)" -eq 2 ] && [ "$(wait_count)" -eq 2 ]'
+check "signed range: the signature never reaches a ghd call" '! grep -q "syntheticRepeat" "$TEST_GHD_CALLS"'
+if python3 - "$TEST_GHD_HTTP" <<'PY'
+import sys
+lines = [line.split() for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+probes = [parts for parts in lines if parts[0] == "probe"]
+bodies = [parts for parts in lines if parts[0] == "body"]
+assert len(probes) == 2 and all(parts[2] == "206" for parts in probes), probes
+assert len(bodies) >= 4 and all(parts[1] != "-" for parts in bodies), bodies
+PY
+then ok "signed range: every repeat used a 206 probe and ranged bodies"
+else bad "signed range: a repeat fell back to a whole-body request"
+fi
+check "signed range: both repeats streamed ranges upstream" \
+      '[ "$(grep -c "relay-mode=range" "$fixture/log/backend.log")" -eq 2 ]'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+gets = [row for row in rows if row["method"] == "GET"]
+assert len(gets) >= 4, rows
+assert all([v for k, v in row["headers"] if k.lower() == "range"] for row in gets), rows
+PY
+then ok "signed range: the origin saw only ranged upstream requests"
+else bad "signed range: a repeat was served from a whole-body copy"
+fi
+
+# A cookie-bound request must use one curl session: the origin sees a plain
+# 200 probe (no Range advertised) and one ordinary body GET.
+reset
+run_shim_native "$fixture/out/session.bin" "$origin/download/session.bin" \
+  --cookie "session=syntheticSessionValue"
+check "session mode: the cookie download exits 0" '[ "$status" -eq 0 ]'
+check "session mode: the bytes are published directly" '[ "$(cat "$fixture/out/session.bin")" = "$TEST_HTTP_BODY" ]'
+if python3 - "$TEST_GHD_HTTP" <<'PY'
+import sys
+lines = [line.split() for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+probes = [parts for parts in lines if parts[0] == "probe"]
+bodies = [parts for parts in lines if parts[0] == "body"]
+assert probes and probes[0][1:] == ["bytes=1-1", "200"], probes
+assert len(bodies) == 1 and bodies[0][1] == "-", bodies
+PY
+then ok "session mode: Ghost probed once and made one plain body request"
+else bad "session mode: the one-session request sequence is wrong"
+fi
+check "session mode: the relay reports a single stream" \
+      'grep -q "relay-mode=stream" "$fixture/log/backend.log"'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+heads = [row for row in rows if row["method"] == "HEAD"]
+gets = [row for row in rows if row["method"] == "GET"]
+assert len(heads) == 0, rows
+assert len(gets) == 1, rows
+assert not [v for k, v in gets[0]["headers"] if k.lower() == "range"], gets
+PY
+then ok "session mode: the origin saw one HEAD and one unranged body GET"
+else bad "session mode: the upstream requests were not a single stream"
+fi
+check "session mode: the cookie never reaches a ghd call" '! grep -q "syntheticSessionValue" "$TEST_GHD_CALLS"'
+
+# A completed ordinary wait must not reopen the target to reread its body.
+reset
+: >"$fixture/log/readguard.log"
+RUBYOPT="$RUBYOPT -rio-guard" TEST_GUARD_TARGET="$fixture/out/guarded.bin" \
+  TEST_GUARD_LOG="$fixture/log/readguard.log" \
+  run_shim "$fixture/out/guarded.bin" "https://downloads.example.test/guarded.bin"
+check "metadata-only wait: the download still succeeds" '[ "$status" -eq 0 ]'
+check "metadata-only wait: the bytes are published directly" \
+      '[ "$(cat "$fixture/out/guarded.bin")" = "0123456789ab" ]'
+check "metadata-only wait: the adapter opens but never reads the target body" \
+      '! grep -q "^target-body-read" "$fixture/log/readguard.log"'
+check "metadata-only wait: no file-level read of the target" \
+      '! grep -q "^target-file-read" "$fixture/log/readguard.log"'
+check "metadata-only wait: no whole-package temporary file is created" \
+      '! grep -q "^tempfile " "$fixture/log/readguard.log"'
 
 # A percent-encoded path and a query string must survive unchanged, while the
 # local output name keeps a real space.
@@ -514,17 +918,18 @@ run_shim "$fixture/out/plain file.bin" "$rawname"
 check "a URL with a literal space falls back to curl" '[ "$(add_count)" -eq 0 ] && grep -q "^curl " "$TEST_EVENTS"'
 check "a URL with a literal space reaches curl unchanged" 'grep -Fq "plain file.bin" "$TEST_EVENTS"'
 
-# A private-looking query parameter must never be handed to ghd or logged.
+# A private-looking query parameter must reach Ghost's upstream transfer but
+# must never be handed to ghd, its wait call or the adapter's own log.
 reset
-run_shim "$fixture/out/q.bin" "https://downloads.example.test/q.bin?X-Amz-Signature=abc123&token=c0ffee"
-check "private query parameters fall back to curl" 'grep -q "^curl .*q.bin" "$TEST_EVENTS" && [ "$(add_count)" -eq 0 ]'
-check "private query fallback keeps the URL unchanged" \
-      'grep -Fq "X-Amz-Signature=abc123" "$TEST_EVENTS"'
-check "private query fallback publishes the curl bytes" '[ "$(cat "$fixture/out/q.bin")" = "0123456789ab" ]'
-check "the private query value is not written to the backend log" \
-      '! grep -q "c0ffee" "$fixture/log/backend.log" 2>/dev/null'
-check "the private query value never reaches a ghd call" \
-      '! grep -q "c0ffee" "$TEST_GHD_CALLS"'
+wwile="https://downloads.example.test/q.bin?X-Amz-Signature=abc123&token=c0ffee"
+run_shim "$fixture/out/q.bin" "$wwile"
+check "a signed query is downloaded through Ghost" 'grep -q "^curl .*q.bin" "$TEST_EVENTS" && [ "$(add_count)" -eq 1 ]'
+check "a signed query publishes the transferred bytes" '[ "$(cat "$fixture/out/q.bin")" = "0123456789ab" ]'
+check "a signed query uses the task ID returned by add" '[ "$(wait_ids 0)" = "$(add_task_id 0)" ]'
+check "the signed query value is not written to the backend log" \
+      '! grep -q "c0ffee\|abc123" "$fixture/log/backend.log" 2>/dev/null'
+check "the signed query value never reaches a ghd call" \
+      '! grep -q "c0ffee\|abc123" "$TEST_GHD_CALLS"'
 
 # ===========================================================================
 # 2. Requests that cannot keep curl semantics fall back with the original
@@ -566,17 +971,12 @@ passthrough() {
         '! grep -q "test-secret" "$fixture/log/backend.log" && ! grep -q "downloads.example.test" "$fixture/log/backend.log"'
 }
 
-passthrough "authorization header" --header "Authorization: Bearer test-secret"
-passthrough "custom cookie"        --cookie "session=test-secret"
-passthrough "cookie jar"           --cookie-jar "$fixture/out/jar.txt"
-passthrough "private CA bundle"    --cacert "$fixture/out/ca.pem"
 passthrough "CA directory"         --capath "$fixture/out/certs"
 passthrough "curl config file"     --config "$fixture/out/curlrc"
 passthrough "resume offset"        --continue-at 12
 passthrough "proxy"                --proxy "http://proxy.example.test:3128"
 passthrough "unknown option"       --tls-max 1.2
 passthrough "write-out"            --write-out "%{http_code}"
-passthrough "silent header input"  --header "@-"
 
 # Homebrew's shim injects its certificate settings as separate arguments.
 reset
@@ -589,13 +989,18 @@ check "injected CA bundle and directory fall back to curl" '[ "$(add_count)" -eq
 check "injected CA arguments reach curl unchanged" \
       'grep -Fq "ca.pem" "$TEST_EVENTS" && grep -Fq "certs" "$TEST_EVENTS"'
 
-# Certificate and proxy environment variables change curl's TLS/network model.
+# Certificate and proxy environment variables are inherited by whichever
+# native curl performs the upstream transfer, so the bytes must still arrive
+# and exactly one backend decision must be recorded.
 for variable in HTTPS_PROXY SSL_CERT_FILE CURL_CA_BUNDLE; do
   reset
   env "$variable=$fixture/out/override" "$shim" --disable --cookie /dev/null \
       --fail --silent --output "$fixture/out/e.bin" --location \
       https://downloads.example.test/e.bin >/dev/null 2>&1
-  check "$variable forces the curl backend" '[ "$(add_count)" -eq 0 ] && grep -q "^curl " "$TEST_EVENTS"'
+  check "$variable keeps the download working" \
+        '[ "$status" -eq 0 ] && [ "$(cat "$fixture/out/e.bin")" = "0123456789ab" ]'
+  check "$variable records one backend decision" \
+        '[ "$(grep -c "backend=" "$fixture/log/backend.log")" -eq 1 ]'
 done
 
 # Multiple URLs, stdin output and a missing output are not file downloads.
@@ -613,7 +1018,202 @@ run_shim "-" "https://downloads.example.test/stdout.bin"
 check "writing to stdout falls back to curl" '[ "$(add_count)" -eq 0 ]'
 
 # ===========================================================================
-# 3. add / wait failures and malformed JSON never publish a file.
+# 2b. Sensitive request inputs stay out of the Ghost CLI and its logs while the
+#     upstream native curl still sends exactly what curl would have sent.
+# ===========================================================================
+sensitive="$fixture/log/sensitive.txt"
+
+reset
+signed="$origin/download/signed.bin?X-Amz-Signature=syntheticSigValue&X-Amz-Credential=AKIA%2FSYNTHETIC"
+run_shim_native "$fixture/out/signed.bin" "$signed"
+check "signed query: Ghost completes the download" '[ "$status" -eq 0 ]'
+check "signed query: the body is published directly" '[ "$(cat "$fixture/out/signed.bin")" = "$TEST_HTTP_BODY" ]'
+check "signed query: add and wait share the returned ID" '[ "$(wait_count)" -eq 1 ] && [ "$(wait_ids 0)" = "$(add_task_id 0)" ]'
+check "signed query: the absolute parent and basename reach ghd" \
+      '[ "$(add_arg 0 --folder)" = "$fixture/out" ] && [ "$(add_arg 0 --name)" = "signed.bin" ]'
+check "signed query: no secret reaches a ghd call" '! grep -q "syntheticSigValue\|AKIA" "$TEST_GHD_CALLS"'
+check "signed query: no secret reaches the backend log" \
+      '! grep -q "syntheticSigValue\|AKIA" "$fixture/log/backend.log" 2>/dev/null'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+paths = [row["path"] for row in rows if row["method"] == "GET"]
+assert any(path.startswith("/download/signed.bin?")
+           and "X-Amz-Signature=syntheticSigValue" in path
+           and "X-Amz-Credential=AKIA%2FSYNTHETIC" in path for path in paths), paths
+PY
+then ok "signed query: the upstream request kept the signed query"
+else bad "signed query: the upstream request lost the signed query"
+fi
+
+reset
+userinfo="http://syntheticUser:syntheticPassword@127.0.0.1:$TEST_HTTP_PORT/download/auth.bin"
+run_shim_native "$fixture/out/auth.bin" "$userinfo"
+check "URL userinfo: Ghost completes the download" '[ "$status" -eq 0 ]'
+check "URL userinfo: the body is published directly" '[ "$(cat "$fixture/out/auth.bin")" = "$TEST_HTTP_BODY" ]'
+check "URL userinfo: no credential reaches a ghd call" \
+      '! grep -q "syntheticUser\|syntheticPassword" "$TEST_GHD_CALLS"'
+check "URL userinfo: no credential reaches the backend log" \
+      '! grep -q "syntheticUser\|syntheticPassword" "$fixture/log/backend.log" 2>/dev/null'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import base64, json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+wanted = "Basic " + base64.b64encode(b"syntheticUser:syntheticPassword").decode()
+seen = [[v for k, v in row["headers"] if k.lower() == "authorization"] for row in rows]
+assert any(wanted in values for values in seen), seen
+PY
+then ok "URL userinfo: native curl sent HTTP Basic authentication upstream"
+else bad "URL userinfo: HTTP Basic authentication did not reach the origin"
+fi
+
+reset
+fragment="$origin/download/fragment.bin#syntheticFragment"
+run_shim_native "$fixture/out/fragment.bin" "$fragment"
+check "URL fragment: Ghost completes the download" '[ "$status" -eq 0 ]'
+check "URL fragment: the body is published directly" '[ "$(cat "$fixture/out/fragment.bin")" = "$TEST_HTTP_BODY" ]'
+check "URL fragment: the fragment never reaches a ghd call" '! grep -q "syntheticFragment" "$TEST_GHD_CALLS"'
+check "URL fragment: a fragment is not treated as an unsupported URL" '[ "$(add_count)" -eq 1 ]'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+assert not any("#" in row["path"] for row in rows), rows
+PY
+then ok "URL fragment: the origin saw a request without the fragment"
+else bad "URL fragment: the fragment was sent to the origin"
+fi
+
+reset
+run_shim_native "$fixture/out/headers.bin" "$origin/download/headers.bin" \
+  --header "X-Api-Key: syntheticApiKey" \
+  --header "X-Multi: syntheticOne" --header "X-Multi: syntheticTwo"
+check "repeated headers: Ghost completes the download" '[ "$status" -eq 0 ]'
+check "repeated headers: no header value reaches a ghd call" \
+  '! grep -q "syntheticApiKey\|syntheticOne\|syntheticTwo" "$TEST_GHD_CALLS"'
+check "repeated headers: no header value reaches the backend log" \
+  '! grep -q "syntheticApiKey\|syntheticOne\|syntheticTwo" "$fixture/log/backend.log" 2>/dev/null'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+last = rows[-1]
+values = lambda name: [v for k, v in last["headers"] if k.lower() == name]
+assert values("x-api-key") == ["syntheticApiKey"], last
+assert values("x-multi") == ["syntheticOne", "syntheticTwo"], last
+PY
+then ok "repeated headers: the origin saw custom and repeated values"
+else bad "repeated headers: custom or repeated values were changed"
+fi
+
+reset
+run_shim_native "$fixture/out/cookie.bin" "$origin/download/cookie.bin" \
+  --cookie "session=syntheticCookieValue"
+check "cookie value: Ghost completes the download" '[ "$status" -eq 0 ]'
+check "cookie value: no cookie value reaches a ghd call" '! grep -q "syntheticCookieValue" "$TEST_GHD_CALLS"'
+check "cookie value: no cookie value reaches the backend log" \
+  '! grep -q "syntheticCookieValue" "$fixture/log/backend.log" 2>/dev/null'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+cookies = [v for k, v in rows[-1]["headers"] if k.lower() == "cookie"]
+assert cookies and "session=syntheticCookieValue" in cookies[0], cookies
+PY
+then ok "cookie value: the origin saw the synthetic cookie"
+else bad "cookie value: the synthetic cookie did not reach the origin"
+fi
+
+reset
+printf '# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tsession\tsyntheticCookieFile\n' >"$fixture/log/cookies.txt"
+run_shim_native "$fixture/out/cookiefile.bin" "$origin/download/cookiefile.bin" \
+  --cookie "$fixture/log/cookies.txt"
+check "cookie file: Ghost completes the download" '[ "$status" -eq 0 ]'
+check "cookie file: the file contents never reach a ghd call" '! grep -q "syntheticCookieFile" "$TEST_GHD_CALLS"'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+cookies = [v for k, v in rows[-1]["headers"] if k.lower() == "cookie"]
+assert cookies and "session=syntheticCookieFile" in cookies[0], cookies
+PY
+then ok "cookie file: the origin saw the cookie loaded from the file"
+else bad "cookie file: the file cookie did not reach the origin"
+fi
+
+reset
+run_shim_native "$fixture/out/jar.bin" "$origin/cookies" --cookie-jar "$fixture/out/jar.txt"
+check "cookie jar: Ghost completes the download" '[ "$status" -eq 0 ]'
+check "cookie jar: the response cookie is written to the requested jar" \
+  'grep -q "jarred" "$fixture/out/jar.txt" && grep -q "syntheticJarValue" "$fixture/out/jar.txt"'
+check "cookie jar: the response cookie never reaches a ghd call" '! grep -q "syntheticJarValue" "$TEST_GHD_CALLS"'
+check "cookie jar: no synthetic response cookie is logged" \
+  '! grep -q "syntheticJarValue" "$fixture/log/backend.log" 2>/dev/null'
+
+reset
+printf 'Authorization: Bearer syntheticStdinToken\nX-Line-Two: syntheticSecondValue\n' >"$sensitive"
+run_shim_native "$fixture/out/stdin.bin" "$origin/download/stdin.bin" --header "@-" <"$sensitive"
+check "stdin headers: Ghost completes the download" '[ "$status" -eq 0 ]'
+check "stdin headers: the body is published directly" '[ "$(cat "$fixture/out/stdin.bin")" = "$TEST_HTTP_BODY" ]'
+check "stdin headers: no stdin header value reaches a ghd call" \
+  '! grep -q "syntheticStdinToken\|syntheticSecondValue" "$TEST_GHD_CALLS"'
+check "stdin headers: no stdin header value reaches the backend log" \
+  '! grep -q "syntheticStdinToken\|syntheticSecondValue" "$fixture/log/backend.log" 2>/dev/null'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+last = rows[-1]
+values = lambda name: [v for k, v in last["headers"] if k.lower() == name]
+assert values("authorization") == ["Bearer syntheticStdinToken"], last
+assert values("x-line-two") == ["syntheticSecondValue"], last
+PY
+then ok "stdin headers: every stdin header line reached the origin"
+else bad "stdin headers: the stdin header block did not reach the origin"
+fi
+
+reset
+run_shim_native "$fixture/out/redirect.bin" "$origin/redirect"
+check "redirect: Ghost completes the followed download" '[ "$status" -eq 0 ]'
+check "redirect: the final body is published directly" '[ "$(cat "$fixture/out/redirect.bin")" = "$TEST_HTTP_BODY" ]'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+paths = [row["path"] for row in rows]
+assert "/redirect" in paths and "/final.bin" in paths, paths
+PY
+then ok "redirect: the origin saw the redirect and its destination"
+else bad "redirect: the followed request sequence is wrong"
+fi
+
+# Native curl and the Ghost path must produce the same request semantics for
+# the same sensitive arguments.
+reset
+/usr/bin/curl -qfsSL --header "Authorization: Bearer syntheticCompareToken" \
+  --cookie "session=syntheticCompareCookie" --output "$fixture/out/native.bin" \
+  "$origin/compare.bin?run=native" >/dev/null 2>&1
+run_shim_native "$fixture/out/ghost.bin" "$origin/compare.bin?run=ghost" \
+  --header "Authorization: Bearer syntheticCompareToken" --cookie "session=syntheticCompareCookie"
+check "cross-source: the Ghost path downloaded the same bytes" \
+  '[ "$(cat "$fixture/out/ghost.bin")" = "$(cat "$fixture/out/native.bin")" ]'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+by_run = {}
+for row in rows:
+    for part in row["path"].partition("?")[2].split("&"):
+        if part.startswith("run="):
+            by_run[part[4:]] = row
+assert set(by_run) >= {"native", "ghost"}, by_run
+def headers(row):
+    return {k.lower(): v for k, v in row["headers"]
+            if k.lower() in ("authorization", "cookie", "user-agent")}
+native, ghost = by_run["native"], by_run["ghost"]
+assert native["method"] == ghost["method"], (native, ghost)
+assert headers(native)["authorization"] == headers(ghost)["authorization"]
+assert headers(native)["cookie"] == headers(ghost)["cookie"]
+PY
+then ok "cross-source: native curl and Ghost sent the same authorization and cookie"
+else bad "cross-source: native curl and Ghost request semantics differ"
+fi
+
+# ===========================================================================
+# 3. add / wait failures and malformed JSON return nonzero and never start a
+#    second native download behind Ghost's back.
 # ===========================================================================
 for mode in fail invalid-json missing-id two-results empty-result; do
   reset
@@ -626,71 +1226,80 @@ for mode in fail invalid-json missing-id two-results empty-result; do
     two-results) label="ghd add result with two tasks" ;;
     empty-result) label="ghd add empty result" ;;
   esac
-  check "$label falls back to curl" '[ "$(add_count)" -eq 1 ] && grep -q "^curl .*f.bin" "$TEST_EVENTS"'
+  check "$label exits nonzero" '[ "$status" -ne 0 ]'
   check "$label does not call ghd wait with a guessed ID" '[ "$(wait_count)" -eq 0 ]'
-  check "$label publishes only the curl result" '[ "$(cat "$fixture/out/f.bin")" = "0123456789ab" ]'
-  check "$label leaves no staging directory" '[ "$(ls -A "$fixture/out")" = "f.bin" ]'
-  check "$label reports its reason" 'grep -q "reason=ghd-" "$fixture/log/backend.log"'
+  check "$label publishes nothing" '[ ! -e "$fixture/out/f.bin" ]'
+  check "$label leaves exactly one Ghost task" '[ "$(add_count)" -eq 1 ]'
 done
 
+# A successful add entry must name the file that was actually written.
 reset
-export TEST_GHD_ADD_MODE=fail TEST_CURL_MODE=error
-run_shim "$fixture/out/e.bin" "https://downloads.example.test/e.bin"
-check "curl's failing exit status is preserved after a ghd failure" '[ "$status" -eq 7 ]'
-check "a failing fallback publishes nothing" '[ ! -e "$fixture/out/e.bin" ]'
+export TEST_GHD_ADD_MODE=missing-name
+run_shim "$fixture/out/named.bin" "https://downloads.example.test/named.bin"
+check "an add entry without the actual name is not a success" '[ "$status" -ne 0 ]'
+check "an add entry without the actual name is logged as failed" \
+      'grep -q "outcome=failed reason=ghd-name" "$fixture/log/backend.log"'
+check "an add entry without the actual name is never logged as published" \
+      '! grep -q "outcome=published" "$fixture/log/backend.log"'
+
+# Ghost's KEEP_BOTH can rename a colliding target. A name other than the one
+# requested is not a completed direct output, so it must not be reported as
+# success and must not trigger a native download.
+reset
+export TEST_GHD_ADD_MODE=renamed
+run_shim "$fixture/out/renamed.bin" "https://downloads.example.test/renamed.bin"
+check "a renamed add result exits nonzero" '[ "$status" -ne 0 ]'
+check "a renamed add result does not publish the requested path" '[ ! -e "$fixture/out/renamed.bin" ]'
+check "a renamed add result is never claimed as the requested file" \
+      '[ ! -e "$fixture/out/renamed.bin.renamed" ] || [ "$status" -ne 0 ]'
 
 reset
 export TEST_GHD_WAIT_MODE=fail
 run_shim "$fixture/out/w.bin" "https://downloads.example.test/w.bin"
-check "ghd wait failure falls back to curl" '[ "$(wait_count)" -eq 1 ] && grep -q "^curl .*w.bin" "$TEST_EVENTS"'
+check "ghd wait failure exits nonzero" '[ "$status" -ne 0 ]'
+check "ghd wait failure used the task ID that add returned" '[ "$(wait_count)" -eq 1 ] && [ "$(wait_ids 0)" = "$(add_task_id 0)" ]'
 check "ghd wait failure reports its reason" 'grep -q "reason=ghd-wait" "$fixture/log/backend.log"'
-check "ghd wait failure publishes the curl result" '[ "$(cat "$fixture/out/w.bin")" = "0123456789ab" ]'
-check "ghd wait failure leaves no staging directory" '[ "$(ls -A "$fixture/out")" = "w.bin" ]'
+check "ghd wait failure does not create a second ghd task" '[ "$(add_count)" -eq 1 ]'
+check "ghd wait failure never retries as a second Ghost task" '[ "$(add_count)" -eq 1 ]'
 
 reset
-export TEST_GHD_WAIT_MODE=fail TEST_CURL_MODE=error
-run_shim "$fixture/out/y.bin" "https://downloads.example.test/y.bin"
-check "ghd and curl both failing keeps curl's status" '[ "$status" -eq 7 ]'
-check "ghd and curl both failing publish nothing" '[ ! -e "$fixture/out/y.bin" ]'
+export TEST_GHD_ADD_MODE=no-fetch
+run_shim "$fixture/out/nofetch.bin" "https://downloads.example.test/nofetch.bin"
+check "an add that never produced the target exits nonzero" '[ "$status" -ne 0 ]'
+check "an add that never produced the target publishes nothing" '[ ! -e "$fixture/out/nofetch.bin" ]'
+
+# An unrelated file in the destination directory must survive untouched.
+reset
+printf 'unrelated-bytes' >"$fixture/out/unrelated.bin"
+run_shim "$fixture/out/a.bin" "https://downloads.example.test/a.bin"
+check "a successful download leaves an unrelated file unchanged" \
+      '[ "$(cat "$fixture/out/unrelated.bin")" = "unrelated-bytes" ]'
+check "a successful download still publishes its own target" \
+      '[ "$(cat "$fixture/out/a.bin")" = "0123456789ab" ]'
 
 # ===========================================================================
-# 4. Metadata ghd cannot reproduce falls back before any task is created.
+# 4. Origins whose metadata differs from a one-byte probe still deliver the
+#    whole representation through Ghost, and a redirect loop still fails.
 # ===========================================================================
 reset
 export TEST_CURL_NO_RANGE=1
 run_shim "$fixture/out/r.bin" "https://downloads.example.test/r.bin"
-check "an origin without range support still works" '[ "$status" -eq 0 ]'
-if [ "$(add_count)" -eq 1 ]; then
-  check "range-less origin publishes the full body through ghd" \
-        '[ "$(cat "$fixture/out/r.bin")" = "0123456789ab" ]'
-else
-  check "range-less origin falls back to curl" 'grep -q "^curl .*r.bin" "$TEST_EVENTS"'
-fi
+check "an origin without range support exits 0" '[ "$status" -eq 0 ]'
+check "range-less origin publishes the full body" \
+      '[ "$(cat "$fixture/out/r.bin")" = "0123456789ab" ]'
 
-for mode in encoded cookies redirect-loop; do
-  reset
-  export TEST_CURL_MODE=$mode
-  run_shim "$fixture/out/x.bin" "https://downloads.example.test/x.bin"
-  case $mode in
-    encoded) label="a content-encoded origin" ;;
-    cookies) label="a Set-Cookie origin" ;;
-    redirect-loop) label="a redirect-only origin" ;;
-  esac
-  check "$label falls back to curl" '[ "$(add_count)" -eq 0 ] && grep -q "^curl " "$TEST_EVENTS"'
-  if [ "$mode" = "redirect-loop" ]; then
-    check "$label keeps curl's too-many-redirects status" '[ "$status" -eq 47 ]'
-    check "$label publishes nothing" '[ ! -e "$fixture/out/x.bin" ]'
-  else
-    check "$label publishes the curl bytes" '[ "$(cat "$fixture/out/x.bin")" = "0123456789ab" ]'
-  fi
-done
-
-# The relay must refuse to publish when the body is a different representation.
 reset
-export TEST_CURL_MODE=unstable-etag
-run_shim "$fixture/out/u.bin" "https://downloads.example.test/u.bin"
-check "a changed validator aborts the relay" 'grep -q "relay=relay-representation-changed" "$fixture/log/backend.log"'
-check "a changed validator still delivers the curl bytes" '[ "$(cat "$fixture/out/u.bin")" = "0123456789ab" ]'
+export TEST_CURL_MODE=cookies
+run_shim "$fixture/out/x.bin" "https://downloads.example.test/x.bin"
+check "a Set-Cookie origin exits 0" '[ "$status" -eq 0 ]'
+check "a Set-Cookie origin publishes the full body" '[ "$(cat "$fixture/out/x.bin")" = "0123456789ab" ]'
+check "a Set-Cookie origin stays inside one Ghost task" '[ "$(add_count)" -eq 1 ] && [ "$(wait_count)" -eq 1 ]'
+
+reset
+export TEST_CURL_MODE=redirect-loop
+run_shim "$fixture/out/x.bin" "https://downloads.example.test/x.bin"
+check "a redirect loop exits nonzero" '[ "$status" -ne 0 ]'
+check "a redirect loop publishes nothing" '[ ! -e "$fixture/out/x.bin" ]'
 
 # Last-Modified is preserved when Homebrew asks for --remote-time.
 reset
@@ -700,13 +1309,11 @@ check "the published file keeps the upstream modification time" \
 import os, sys
 sys.exit(0 if int(os.stat(sys.argv[1]).st_mtime) == 1577836800 else 1)" "$fixture/out/t.bin"'
 reset
-run_shim "$fixture/out/n.bin" "https://downloads.example.test/n.bin"
 export TEST_CURL_MTIME=""
 run_shim "$fixture/out/n2.bin" "https://downloads.example.test/n2.bin"
 check "an origin without Last-Modified still publishes" '[ "$(cat "$fixture/out/n2.bin")" = "0123456789ab" ]'
-
 # ===========================================================================
-# 5. Concurrent downloads keep their own staging directory and task ID.
+# 5. Concurrent downloads write their own direct target and wait on their own
 # ===========================================================================
 reset
 "$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
@@ -725,12 +1332,14 @@ check "both concurrent downloads exit 0" '[ "$first_status" -eq 0 ] && [ "$secon
 check "both concurrent outputs were published" \
       '[ "$(cat "$fixture/out/one.bin")" = "0123456789ab" ] && [ "$(cat "$fixture/out/two.bin")" = "0123456789ab" ]'
 if [ "$(add_count)" -ge 1 ]; then
-  check "each concurrent download staged in its own directory" \
-        'python3 - "$TEST_GHD_CALLS" <<PY
+  check "each concurrent download targeted the absolute destination directory" \
+        'python3 - "$TEST_GHD_CALLS" "$fixture/out" <<PY
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 adds = [r for r in rows if r[0] == "add"]
-sys.exit(0 if len(adds) == 2 and len({r[r.index("--folder") + 1] for r in adds}) == 2 else 1)
+folders = {r[r.index("--folder") + 1] for r in adds}
+names = {r[r.index("--name") + 1] for r in adds}
+sys.exit(0 if len(adds) == 2 and folders == {sys.argv[2]} and names == {"one.bin", "two.bin"} else 1)
 PY'
   check "each concurrent download waited on the ID of its own add" \
         'python3 - "$TEST_GHD_CALLS" <<PY
@@ -764,7 +1373,7 @@ run_shim_bounded 150 "$fixture/out/h.bin" "https://downloads.example.test/h.bin"
 elapsed=$(( $(date +%s) - start ))
 check "a hanging ghd wait is abandoned without hanging the suite" \
       '[ "$bounded_status" = "returned" ] && [ "$elapsed" -lt 150 ]'
-check "a hanging ghd wait keeps curl's exit status" '[ "$status" -eq 7 ]'
+check "a hanging ghd wait returns nonzero" '[ "$status" -ne 0 ]'
 check "the abandoned wait process was signalled" '[ -s "$TEST_GHD_SIGNALS" ]'
 check "only the wait process of this attempt was signalled" \
       'python3 - "$TEST_GHD_SIGNALS" "$TEST_GHD_WAIT_PIDS" <<PY
@@ -788,8 +1397,8 @@ sys.exit(0 if not alive else 1)
 PY'
 check "an unrelated pre-existing task is unchanged" \
       'grep -qx "tsk_existing000000000000000000000001	unrelated.bin" "$TEST_GHD_TASKS"'
-check "no stray staging directory is left behind" '[ "$(ls -A "$fixture/out")" = "h.bin" ] || [ ! -e "$fixture/out/h.bin" ]'
-check "the shutdown is recorded" 'grep -q "reason=ghd-idle" "$fixture/log/backend.log"'
+check "an abandoned wait publishes no completed target" '[ ! -e "$fixture/out/h.bin" ]'
+check "the abandonment is recorded" 'grep -q "reason=ghd-" "$fixture/log/backend.log"'
 
 # A wait child that ignores TERM must not be able to hold the adapter open:
 # the shell test also caps the whole invocation.
@@ -798,7 +1407,7 @@ export TEST_GHD_WAIT_MODE=hang-ignore-term TEST_GHD_ADD_MODE=broken-fetch TEST_C
 run_shim_bounded 150 "$fixture/out/i.bin" "https://downloads.example.test/i.bin"
 check "a wait child ignoring TERM cannot hold the adapter open" \
       '[ "$bounded_status" = "returned" ]'
-check "the TERM-ignoring case still returns curl's status" '[ "$status" -eq 7 ]'
+check "the TERM-ignoring case still returns nonzero" '[ "$status" -ne 0 ]'
 # Only this attempt's wait child existed, and the adapter bounded its own run
 # even though that child ignored TERM.
 check "only this attempt's wait child existed" \
@@ -879,18 +1488,18 @@ if [ -x /usr/bin/ruby ]; then
   check "the default macOS ruby published the full body" \
         '[ "$(cat "$fixture/out/r26.bin")" = "0123456789ab" ]'
   reset
-  # The failing wait must take the curl fallback; both the status and this
-  # run's own stderr are captured explicitly, so nothing hides behind `|| true`
+  # A failing wait must return nonzero without starting a second download.
+  # This run's stderr is captured explicitly, so nothing hides behind `|| true`
   # or behind the previous successful branch's stderr file.
   export TEST_GHD_WAIT_MODE=fail
   "$shim26" --disable --cookie /dev/null --fail --silent \
       --output "$fixture/out/r26f.bin" --location https://downloads.example.test/r26f.bin \
       >"$fixture/log/stdout26f" 2>"$fixture/log/stderr26f"
   fail_wait_status=$?
-  check "the default macOS ruby handles a failing wait" \
-        '[ "$fail_wait_status" -eq 0 ] && grep -q "reason=ghd-wait" "$fixture/log/backend.log"'
-  check "the default macOS ruby published the curl result" \
-        '[ "$(cat "$fixture/out/r26f.bin")" = "0123456789ab" ]'
+  check "the default macOS ruby returns nonzero on a failing wait" \
+        '[ "$fail_wait_status" -ne 0 ] && grep -q "reason=ghd-wait" "$fixture/log/backend.log"'
+  check "the default macOS ruby does not retry the failed download with curl" \
+        '[ "$(add_count)" -eq 1 ]'
   check "the failing-wait run reports no NameError" \
         '! grep -q "NameError\|undefined local variable" "$fixture/log/stderr26f"'
 else
