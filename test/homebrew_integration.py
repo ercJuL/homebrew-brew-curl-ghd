@@ -86,6 +86,12 @@ begin
   raise 'Adapter supplied a different temporary namespace' unless status.success? && actual == File.realpath(normal.strip)
   emit(trace, "#{operation}: TMPDIR matches Darwin user temporary directory")
   verify_app(root, trace, operation, 'before', config.fetch('pid'))
+  # The formal witness refuses a wrong add URL before forwarding it. Only a
+  # verified public original URL is ever written; a mismatch prints no value.
+  if operation == 'add' && config['expected_original_url']
+    raise 'Unexpected download URL' unless ARGV.fetch(1, '') == config['expected_original_url']
+    emit(trace, "ghd add url #{config['expected_original_url']}")
+  end
   output, status = Open3.popen2(config.fetch('ghd'), *ARGV) do |input, stdout, waiter|
     input.close
     verify_app(root, trace, operation, 'during', config.fetch('pid'))
@@ -95,13 +101,31 @@ begin
   if status.success? && %w[add wait].include?(operation)
     if operation == 'add'
       folder = ARGV.fetch(ARGV.index('--folder') + 1)
-      name = ARGV.fetch(ARGV.index('--name') + 1)
-      emit(trace, "ghd add target #{folder}/#{name}")
+      target_name = ARGV.fetch(ARGV.index('--name') + 1)
+      emit(trace, "ghd add target #{folder}/#{target_name}")
     end
     id = operation == 'add' ? JSON.parse(output).fetch('result').first.fetch('taskId') : ARGV.fetch(1)
     raise 'Unexpected task ID' unless id.match?(/\Atsk_[A-Za-z0-9_-]+\z/)
     emit(trace, "ghd #{operation} done #{id}")
-  end
+    state_path = File.join(root, 'ghost-target.json')
+    if operation == 'add'
+      File.open(state_path, 'w', 0o600) do |state|
+        state.write(JSON.generate('id' => id, 'path' => File.join(folder, target_name)))
+      end
+    else
+      state = JSON.parse(File.read(state_path))
+      target = state['path']
+      if state['id'] == id
+        begin
+          stat = File.lstat(target)
+          if stat.file? && stat.uid == Process.uid && stat.nlink == 1
+            emit(trace, "ghd wait target device #{stat.dev} inode #{stat.ino}")
+          end
+        rescue SystemCallError
+          nil
+        end
+      end
+    end
   STDOUT.write(output)
   exit(status.exitstatus || 1)
 rescue StandardError => error
@@ -372,7 +396,10 @@ class Environment:
         digest = cask.get("sha256")
         if isinstance(digest, list):
             digest = digest[0]
-        return str(cask.get("version")), str(digest)
+        url = cask.get("url")
+        if isinstance(url, list):
+            url = url[0]
+        return str(cask.get("version")), str(digest), str(url)
 
     def seed_godot_cache(self):
         self.cache = self.root / "cache-godot"
@@ -400,27 +427,53 @@ class Environment:
 
     def verify_godot(self, expected_digest=None):
         self.seed_godot_cache()
-        version, official = self.godot_cask()
+        version, official, original_url = self.godot_cask()
         self.report.require(f"official Godot cask {version} publishes a SHA-256",
                             re.fullmatch(r"[0-9a-f]{64}", official) is not None)
         if expected_digest:
             self.report.require("the official Godot cask SHA-256 matches the pinned one",
                                 official == expected_digest)
+        declared = urlsplit(original_url)
+        self.report.require("the cask declares an absolute original HTTPS URL",
+                            declared.scheme == "https" and bool(declared.hostname))
+        self.report.require("the real cask declaration has no credentials or query for witness logging",
+                            declared.username is None and declared.password is None
+                            and declared.query is None and declared.fragment is None)
+        curl_sh = self.prefix / "Library/Homebrew/utils/curl.sh"
+        cask_sh = self.prefix / "Library/Homebrew/cask/download.rb"
+        curl_original = curl_sh.read_bytes()
+        cask_original = cask_sh.read_bytes()
         saved = self.env.pop("HOMEBREW_NO_INSTALL_FROM_API", None)
         try:
             self.control("enable")
+            # Repeating enable must not rewrite or duplicate either file.
+            self.control("enable")
             self.report.require("the candidate is enabled in the isolated save",
                                 "当前选择 Ghost 适配器" in self.control("status"))
+            witness = json.loads((self.root / "ghost-witness.json").read_text())
+            witness["expected_original_url"] = original_url
+            (self.root / "ghost-witness.json").write_text(json.dumps(witness))
             decisions, trace = self.phase("Godot cask fetch", self.brew, "fetch", "--cask", "godot",
-                                          timeout=1800)
+                                          timeout=1800, direct=True)
         finally:
             self.control("disable")
+            self.control("disable")
+            witness = json.loads((self.root / "ghost-witness.json").read_text())
+            witness.pop("expected_original_url", None)
+            (self.root / "ghost-witness.json").write_text(json.dumps(witness))
             if saved is not None:
                 self.env["HOMEBREW_NO_INSTALL_FROM_API"] = saved
-        self.report.require("the Godot transfer streamed ranges through the relay",
-                            "relay-mode=range" in decisions)
-        self.report.require("the Godot transfer used native upstream ranges",
-                            "relay=upstream-range" in decisions)
+        self.report.require("disable restores curl.sh byte-for-byte",
+                            curl_sh.read_bytes() == curl_original)
+        self.report.require("disable restores cask/download.rb byte-for-byte",
+                            cask_sh.read_bytes() == cask_original)
+        self.report.require("the disabled Homebrew has no cask bridge marker",
+                            "BEGIN brew-curl-ghd cask request" not in cask_sh.read_text(encoding="utf-8"))
+        adds = re.findall(r"^ghd add url (.+)$", trace, re.MULTILINE)
+        self.report.require("the cask transfer handed Ghost the exact declared original URL",
+                            adds == [original_url])
+        self.report.require("the Godot transfer did not use the loopback relay",
+                            "transport=original-url" in decisions and "relay=" not in decisions)
         targets = re.findall(r"^ghd add target (.+)$", trace, re.MULTILINE)
         self.report.require("the cask transfer handed Ghost exactly one direct target",
                             len(targets) == 1)
@@ -434,6 +487,13 @@ class Environment:
         self.report.require(f"the final Godot artifact exists at {final.name}", final.is_file())
         self.report.require("the final Godot artifact matches the official cask SHA-256",
                             sha256(final) == official)
+        inodes = re.findall(r"^ghd wait target device ([0-9]+) inode ([0-9]+)$", trace, re.MULTILINE)
+        self.report.require("the completed .incomplete target kept one device and inode",
+                            len(inodes) == 1)
+        device, inode = (int(part) for part in inodes[0])
+        final_stat = final.stat()
+        self.report.require("the final artifact is the same device and inode Ghost wrote",
+                            (final_stat.st_dev, final_stat.st_ino) == (device, inode))
         logged = self.command_log.read_text(encoding="utf-8")
         self.report.require("no signed cask value survives in the command log",
                             re.search(r"(?i)x-amz-signature=(?!<redacted>)", logged) is None
@@ -465,7 +525,8 @@ end
         self.versioned_formula(assets, "1.1.0", "LICENSE.Homebrew", UPGRADE_SHA256)
         return self.prefix / "Library/Taps/qa/homebrew-public-assets"
 
-    def phase(self, name, command, *args, private_decision_log=False, timeout=None):
+    def phase(self, name, command, *args, private_decision_log=False, timeout=None,
+              direct=False):
         log_offsets = [path.stat().st_size for path in (self.decisions, self.trace)]
         for path in (self.decisions, self.trace):
             with path.open("a", encoding="utf-8") as stream:
@@ -482,6 +543,9 @@ end
         self.report.require(f"{name}: command exited 0 and Ghost published ({', '.join(adds)})",
                             len(adds) == 1 and waits == adds and "WITNESS ERROR" not in trace
                             and (private_decision_log or decisions.count("backend=ghd outcome=published") == 1))
+        if direct:
+            self.report.require(f"{name}: the transfer used the declared original URL",
+                                "transport=original-url" in decisions and "relay=" not in decisions)
         self.same_gui(name)
         return decisions, trace
 
@@ -499,6 +563,9 @@ end
 
     def verify_downloads(self, asset_tap):
         curl_sh = self.prefix / "Library/Homebrew/utils/curl.sh"
+        cask_sh = self.prefix / "Library/Homebrew/cask/download.rb"
+        original = curl_sh.read_bytes()
+        cask_original = cask_sh.read_bytes()
         original = curl_sh.read_bytes()
         self.control("status")
         try:
@@ -524,6 +591,8 @@ end
         finally:
             self.control("disable")
             self.report.require("disable restores curl.sh byte-for-byte", curl_sh.read_bytes() == original)
+            self.report.require("disable restores cask/download.rb byte-for-byte",
+                                cask_sh.read_bytes() == cask_original)
 
 
 def main():
@@ -532,6 +601,8 @@ def main():
     parser.add_argument("--keep", action="store_true", help="keep the isolated prefix after success")
     parser.add_argument("--candidate", action="store_true",
                         help="overlay the work-tree adapter and verify the Godot cask fetch")
+    parser.add_argument("--godot-only", action="store_true",
+                        help="with --candidate, skip the public-asset entry and run only the Godot cask fetch")
     parser.add_argument("--brew-prefix", type=Path,
                         help="reuse an existing isolated Homebrew prefix instead of cloning")
     parser.add_argument("--godot-sha", help="pin the expected official Godot cask SHA-256")
@@ -539,6 +610,8 @@ def main():
                         default=os.environ.get("BREW_CURL_GHD_API_CACHE"),
                         help="seed the signed Homebrew API index from this cache path")
     options = parser.parse_args()
+    if options.godot_only and not options.candidate:
+        parser.error("--godot-only requires --candidate")
     report = Report()
     sample = ("https://syntheticUser:syntheticPassword@cdn.example.test/asset.dmg"
               "?sig=syntheticSig&jwt=syntheticJwt&se=syntheticExpires&unknown=syntheticOther")
@@ -580,8 +653,9 @@ def main():
                         environment.install_adapter(source)
                         if options.candidate:
                             environment.install_candidate()
-                        assets = environment.prepare_assets()
-                        environment.verify_downloads(assets)
+                        if not options.godot_only:
+                            assets = environment.prepare_assets()
+                            environment.verify_downloads(assets)
                         if options.candidate:
                             environment.verify_godot(options.godot_sha)
                         all_trace = environment.trace.read_text()
