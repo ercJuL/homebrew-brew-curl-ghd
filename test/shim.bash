@@ -1714,12 +1714,13 @@ for preset_case in unsafe duplicate malformed; do
 done
 
 reset
-ln -s /dev/null "$preset_dir/UserConfig.json"
+fixture_preset='{"Network":{"HeadersPresets":[{"headers":{}}],"CurrentHeadersPreset":0}}'
+check "cask preset fixture: the private configuration links to a valid preset" \
+      'rm -f "$preset_dir/UserConfig.json" && printf "%s\n" "$fixture_preset" >"$preset_dir/valid.json" && ln -s "$preset_dir/valid.json" "$preset_dir/UserConfig.json" && [ -L "$preset_dir/UserConfig.json" ]'
 export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$declared" "$resolved" "$out")"
 run_shim "$out" "$resolved"
 check "cask preset: a symlinked private config keeps the relay path" \
       '[ "$status" -eq 0 ] && case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
-write_preset '{"Network":{"HeadersPresets":[{"headers":{}}],"CurrentHeadersPreset":0}}'
 
 reset
 rm -f "$preset_dir/UserConfig.json"
@@ -1758,31 +1759,45 @@ paired_url_b='https://downloads.example.test/b.bin?raw=true#two'
 paired_res_a='https://cdn.example.test/a.bin'
 paired_res_b='https://cdn.example.test/b.bin'
 (
+  export TEST_GHD_CALLS="$fixture/log/first.calls" TEST_GHD_TASKS="$fixture/log/first.tasks"
+  export HOMEBREW_BREW_CURL_GHD_LOG="$fixture/log/first.backend"
   export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$paired_url_a" "$paired_res_a" "$fixture/out/one.bin")"
   run_shim "$fixture/out/one.bin" "$paired_res_a"
+  exit "$status"
 ) &
 first=$!
 (
+  export TEST_GHD_CALLS="$fixture/log/second.calls" TEST_GHD_TASKS="$fixture/log/second.tasks"
+  export HOMEBREW_BREW_CURL_GHD_LOG="$fixture/log/second.backend"
   export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$paired_url_b" "$paired_res_b" "$fixture/out/two.bin")"
   run_shim "$fixture/out/two.bin" "$paired_res_b"
+  exit "$status"
 ) &
 second=$!
 wait "$first"; first_status=$?
 wait "$second"; second_status=$?
 check "cask direct concurrency: both downloads exit 0" \
       '[ "$first_status" -eq 0 ] && [ "$second_status" -eq 0 ]'
-if python3 - "$TEST_GHD_CALLS" <<'PY'
-import json, sys
-rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
-adds = [row for row in rows if row and row[0] == "add"]
-waits = [row for row in rows if row and row[0] == "wait"]
-urls = {row[row.index("--name") + 1]: row[1] for row in adds}
-assert urls == {"one.bin": "https://downloads.example.test/a.bin?download=1#one",
-                "two.bin": "https://downloads.example.test/b.bin?raw=true#two"}, urls
-assert len(waits) == 2, waits
+if python3 - "$fixture/log" "$fixture/out" "$TEST_CURL_BODY" "$paired_url_a" "$paired_url_b" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+logs, output = map(Path, sys.argv[1:3])
+body = sys.argv[3].encode()
+for label, name, url in zip(("first", "second"), ("one.bin", "two.bin"), sys.argv[4:]):
+    add, wait = [json.loads(line) for line in (logs / f"{label}.calls").read_text().splitlines()]
+    task, = (logs / f"{label}.tasks").read_text().splitlines()
+    task_id, task_name = task.split("\t")
+    assert add[:2] == ["add", url] and add[add.index("--name") + 1] == task_name == name
+    assert Path(add[add.index("--folder") + 1]) == output
+    assert wait == ["wait", task_id]
+    assert (output / name).read_bytes() == body
+    assert (logs / f"{label}.backend").read_text().splitlines().count(
+        "curl-ghd: backend=ghd outcome=published") == 1
 PY
-then ok "cask direct concurrency: each add kept its own declared URL and name"
-else bad "cask direct concurrency: declared URLs or names crossed"
+then ok "cask direct concurrency: each invocation published its own URL, output and wait ID"
+else bad "cask direct concurrency: the two invocations did not preserve their own tasks and outputs"
 fi
 check "cask direct concurrency: neither request ran native curl" '[ "$(curl_events)" -eq 0 ]'
 
@@ -1969,7 +1984,7 @@ class CurlDownloadStrategy
   end
 
   def system_command(executable, args: [], env: {}, **options)
-    @calls << [args.map(&:to_s), env, options]
+    @calls << [executable, args.map(&:to_s), env, options]
     true
   end
 end
@@ -2004,13 +2019,15 @@ def run_case(name, declared, resolved, expected:, checksum: "a" * 64, specs: {},
     download.fake_strategy = strategy
     selected = download.downloader
     selected.args = args if args && selected.respond_to?(:args=)
-    begin
-      selected.send(:_fetch, url: fetch_url || declared, resolved_url: resolved, timeout: 1)
-    rescue StandardError
-      nil
+    selected.send(:_fetch, url: fetch_url || declared, resolved_url: resolved, timeout: 1)
+    original_args = args || ["--disable", "--location", "--output", path, resolved]
+    command, actual_args, env, options = strategy.calls.first
+    unless strategy.calls.size == 1 && command == "/usr/bin/curl" &&
+           actual_args == original_args && options[:input] == input
+      emit(name, false, "expected one original curl command with unchanged arguments and input")
+      next
     end
-    call = strategy.calls.first
-    raw = call && call[1]["HOMEBREW_BREW_CURL_GHD_CASK_REQUEST"]
+    raw = env["HOMEBREW_BREW_CURL_GHD_CASK_REQUEST"]
     request = raw && JSON.parse(raw)
     detail = request ? request.reject { |key, _| key == "headers" }.inspect : "no request"
     if expected

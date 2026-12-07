@@ -126,6 +126,7 @@ begin
         end
       end
     end
+  end
   STDOUT.write(output)
   exit(status.exitstatus || 1)
 rescue StandardError => error
@@ -203,6 +204,13 @@ def clip(text, limit=12000):
         return text
     half = limit // 2
     return f"{text[:half]}\n... [{len(text) - limit} bytes omitted] ...\n{text[-half:]}"
+
+def public_cask_declaration(url):
+    declared = urlsplit(url)
+    return (declared.scheme == "https" and bool(declared.hostname)
+            and declared.username is None and declared.password is None
+            and not declared.query and not declared.fragment)
+
 
 class Environment:
     def __init__(self, root, report, prefix=None, api_cache=None):
@@ -295,10 +303,26 @@ class Environment:
         self.host_repository = installed
         vendor = Path("Library/Homebrew/vendor")
         if self.external_prefix:
-            self.report.require("candidate prefix is not the host Homebrew",
-                                self.prefix != installed)
-            self.report.require("candidate prefix is a Homebrew checkout",
-                                (self.prefix / "Library/Homebrew").is_dir())
+            self.report.require("candidate brew reports the isolated prefix and repository",
+                                self.prefix != installed
+                                and not self.prefix.is_relative_to(installed)
+                                and not installed.is_relative_to(self.prefix)
+                                and all(Path(self.brew(flag)).resolve() == self.prefix
+                                        for flag in ("--prefix", "--repository")))
+            entries = [self.prefix / relative for relative in (
+                "Library/Homebrew/utils/curl.sh", "Library/Homebrew/cask/download.rb",
+            )]
+            self.report.require("candidate Homebrew entry files are private to its prefix",
+                                all(path.resolve().is_relative_to(self.prefix) and path.is_file()
+                                    and not path.is_symlink() and path.stat().st_nlink == 1
+                                    for path in entries))
+            targets = [self.prefix / relative for relative in (
+                "Library/Taps/homebrew/homebrew-core", "Library/Taps/ercjul/homebrew-brew-curl-ghd",
+                "opt/git/bin/git", "Cellar/brew-curl-ghd", "opt/brew-curl-ghd", "bin/brew-curl-ghd",
+            )]
+            self.report.require("candidate write destinations are fresh and inside its prefix",
+                                all(path.resolve().is_relative_to(self.prefix) and not path.exists()
+                                    and not path.is_symlink() for path in targets))
         else:
             self.run(GIT, "clone", "--shared", "--quiet", installed, self.prefix)
             for name in ("bundle", "portable-ruby"):
@@ -372,8 +396,9 @@ class Environment:
                             re.search(r'version "0\.1\.0"', formula) is not None)
         self.report.require("the public Formula still names the v0.1.0 tag",
                             re.search(r'tag:\s+"v0\.1\.0"', formula) is not None)
-        installed = Path(self.brew("--prefix", ADAPTER))
-        self.report.require("the stable install is version 0.1.0", installed.name == "0.1.0")
+        installed = Path(self.brew("--prefix", ADAPTER)).resolve()
+        self.report.require("the stable install is version 0.1.0 in the isolated Cellar",
+                            installed == self.prefix / "Cellar/brew-curl-ghd/0.1.0")
         for relative in RUNTIME:
             source = ROOT / relative
             target = installed / relative
@@ -433,12 +458,8 @@ class Environment:
         if expected_digest:
             self.report.require("the official Godot cask SHA-256 matches the pinned one",
                                 official == expected_digest)
-        declared = urlsplit(original_url)
-        self.report.require("the cask declares an absolute original HTTPS URL",
-                            declared.scheme == "https" and bool(declared.hostname))
-        self.report.require("the real cask declaration has no credentials or query for witness logging",
-                            declared.username is None and declared.password is None
-                            and declared.query is None and declared.fragment is None)
+        self.report.require("the cask declares a public HTTPS URL without query or fragment",
+                            public_cask_declaration(original_url))
         curl_sh = self.prefix / "Library/Homebrew/utils/curl.sh"
         cask_sh = self.prefix / "Library/Homebrew/cask/download.rb"
         curl_original = curl_sh.read_bytes()
@@ -627,6 +648,16 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="h.", dir=scratch)).resolve()
     try:
         print(f"Integration logs: {root}", flush=True)
+        witness_syntax = subprocess.run(["/usr/bin/ruby", "-c"], input=WITNESS, text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+        report.require("embedded Ghost witness passes Ruby syntax checking",
+                       witness_syntax.returncode == 0)
+        declaration = "https://downloads.example.test/release.dmg"
+        report.require("witness accepts an ordinary public HTTPS declaration and rejects private URL parts",
+                       public_cask_declaration(declaration)
+                       and not public_cask_declaration(declaration + "?sig=synthetic")
+                       and not public_cask_declaration(declaration + "#synthetic")
+                       and not public_cask_declaration("https://synthetic@downloads.example.test/release.dmg"))
         offline = subprocess.run(["/bin/bash", str(ROOT / "test/shim.bash")], text=True,
                                  env={**os.environ, "BREW_CURL_GHD_TEST_ROOT": scratch},
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
