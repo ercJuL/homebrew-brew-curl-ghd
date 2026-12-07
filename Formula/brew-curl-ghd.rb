@@ -33,7 +33,7 @@ class BrewCurlGhd < Formula
   end
 
   test do
-    assert_match "brew-curl-ghd #{version}", shell_output("#{bin}/brew-curl-ghd --version")
+    assert_equal version.to_s, shell_output("#{bin}/brew-curl-ghd --version").strip
     assert_predicate libexec/"curl-ghd", :executable?
     assert_match "BEGIN brew-curl-ghd selection", (libexec/"curl-loader.sh").read
   end

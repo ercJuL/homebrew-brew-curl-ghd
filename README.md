@@ -8,6 +8,7 @@
 
 ```sh
 brew tap ercJuL/brew-curl-ghd
+brew trust ercJuL/brew-curl-ghd
 brew install ercJuL/brew-curl-ghd/brew-curl-ghd
 brew-curl-ghd status      # 查看实际选择、Ghost 版本与已知配置
 brew-curl-ghd enable      # 可逆地接入
@@ -49,23 +50,19 @@ Ghost 负责分段、并发和落盘；适配器在任务成功且文件大小�
 | `https://ghcr.io/v2/homebrew/core/<公式路径>/blobs/sha256:<64hex>`，经 `--header @-` 传入 Homebrew 固定的公开匿名头部 | Ghost 下载，交付前核对文件 SHA-256 等于该 blob 摘要 |
 | 典型 `brew fetch hello` 的 bottle 正文 | Ghost 下载（已实测） |
 | 同一 `brew fetch hello` 的 bottle manifest | curl（该请求把匿名令牌作为普通 `--header` 传入，安全回退） |
-| cask 的 GitHub 发布地址等带签名 query 的跳转 | curl（签名参数不交给 Ghost） |
+| 初始 URL 含敏感 query，或 Homebrew 先解析出带签名参数的 cask 地址 | curl |
 | 需要续传、请求体、头部探测、多 URL 或未知选项的调用 | curl |
 
 `brew fetch` 之外的元数据、API 请求和 GHCR 认证交换始终由 curl 处理。
 
+当适配器收到普通公开 HTTPS URL 时，可以经原生 curl 跟随 HTTPS 重定向并把正文流式交给 Ghost。重定向目标及其签名参数始终留在 curl 进程内。
+
 ## 环境前提与实测范围
 
-- Homebrew 7.0.19：已在本机隔离前缀（独立 `--repository`、`HOME`、`XDG_CONFIG_HOME`、缓存）实跑。
-  该版本里 `select_tool` 会把 `HOMEBREW_CURL_PATH` 当作建议值，在可用的系统 curl 存在时跳过它，
-  因此需要上面的 loader。`enable` 以 `setup_curl` 的内容摘要作为判据：结构未知就拒绝，不按其他版本猜测。
-  公开 HTTPS 单文件与 `disable`。
-- Ghost Downloader 4.6.5：仅核对上游 `app/cli.py`、`tests/test_cli.py` 与 4.6.4 是同一 Git blob，
-  CLI 接口一致，因此允许启用；未在本机安装 4.6.5 实跑。
-- 由于中继只使用 127.0.0.1 的明文 HTTP，本方案**不依赖** Ghost 的
-  “下载时验证 SSL 证书”设置，也不依赖“保留文件修改时间”：前者由 curl 完成，
-  后者由 `--remote-time` 与探测到的 `Last-Modified` 完成。
-  `status` 仍会以只读方式报告这两项磁盘配置值，方便核对；磁盘值不代表正在运行的实例状态。
+- Homebrew 7.0.19 与 Ghost Downloader 4.6.4 已在独立 `HOME`、配置、缓存和 Homebrew 检出的 macOS 上实测。公开 HTTPS formula 源码、`hello` bottle 正文和受控 HTTP 自检由 Ghost 完成。Homebrew 先解析出签名 URL 的 cask 下载由 curl 完成。
+- Ghost Downloader 4.6.5 的 `app/cli.py` 和 `tests/test_cli.py` 与 4.6.4 使用相同的 Git blob，因此允许启用。4.6.5 尚无实机验证。
+- Ghost 的「下载时验证 SSL 证书」设置需要重启应用才生效。`status` 只读报告它和下载组「保留文件修改时间」的磁盘布尔值。便携安装可用 `HOMEBREW_BREW_CURL_GHD_USER_CONFIG` 指定 `UserConfig.json`。磁盘值无法证明运行中的实例配置。
+- 下载中继由原生 curl 验证上游 TLS，并在 `--remote-time` 时应用上游 `Last-Modified`。上游无此响应头时，交付文件使用本地写入时间。
 - 中继方案要求 Ghost 直连本地回环地址。如果系统或代理把所有 HTTP 流量强制导走，
   该请求会回退到 curl。
 
@@ -74,11 +71,12 @@ Ghost 负责分段、并发和落盘；适配器在任务成功且文件大小�
 - Ghost 的任务历史和手工“重试”保存的是本次的回环地址，任务结束后地址失效。
   需要重下时请重新运行 `brew fetch`/`brew install`，不要重试旧任务。
 - 本方案不需要修改 shell 启动文件，也不常驻后台进程。
+- 设置了 `HOMEBREW_FORCE_BREWED_CURL` 或自己的 `HOMEBREW_CURL_PATH` 时，Homebrew 保留自己的 curl 选择。启用和禁用使用独立的 `brew-curl-ghd.conf`。
 - 升级 Homebrew 也会替换 `curl.sh`，loader 随之消失，下载回到 curl。
   升级后重新运行 `brew-curl-ghd enable` 即可，`disable` 时也不会删除别人的改动
   （遇到被改动的标记会报告并保留原文件）。
-- 卸载前请先 `brew-curl-ghd disable`，否则 loader 会指向已删除的适配器。这种情况下
-  Homebrew 只会回退到原生 curl 并打印一条提示。
+- 卸载前运行 `brew-curl-ghd disable`，以清除启用配置和 loader。
+- 排查分流时可以设置 `HOMEBREW_BREW_CURL_GHD_LOG` 为自己有权写入的日志绝对路径。`backend=ghd outcome=published` 表示 Ghost 已交付完整文件。日志仅记录分流、阶段和原因。
 
 ## 许可与来源
 
