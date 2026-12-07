@@ -351,7 +351,7 @@ class CurlGhd
       @sources = []
       @clients = []
       @workers = []
-      @coverage = []
+      @range_body_verified = false
       @active = 0
       @last_transfer = clock
     end
@@ -372,6 +372,14 @@ class CurlGhd
     end
 
     def finish
+      unless @stream
+        # A successful task wait is Ghost's completion authority. Its dynamic
+        # splits can abandon the rest of an earlier response after consuming a
+        # prefix, so pending requests must be cancelled rather than drained.
+        stop
+        check_failure
+        return
+      end
       @mutex.synchronize do
         while @active.positive?
           raise TransferError.new("relay-idle", 28) if clock - @last_transfer > IDLE_SECONDS
@@ -392,7 +400,7 @@ class CurlGhd
         if @stream
           @stream_finished && !@failure
         else
-          @coverage == [[0, @size - 1]]
+          @range_body_verified && !@failure
         end
       end
     end
@@ -408,7 +416,7 @@ class CurlGhd
         @clients.each { |client| client.close rescue nil }
         @sources.dup
       end
-      @server&.close
+      @server.close if @server && !@server.closed?
       @acceptor&.join
       sources.each { |link| close_source(link) }
       @workers.each(&:join)
@@ -666,14 +674,13 @@ class CurlGhd
         @log.call("relay=upstream-range")
         reply(socket, status, values)
         committed = true
-        receive_body(source, socket, range.size)
-        mark_complete(range)
+        receive_body(source, socket, range.size, range_evidence: true)
       rescue TransferError => e
-        @log.call("relay=#{e.message}")
+        @log.call("relay=#{e.message}") unless @mutex.synchronize { @stopping }
         reply(socket, "502 Bad Gateway", ["Content-Length: 0"]) unless committed
-        # A transient range failure belongs to Ghost's retry policy. No failed
-        # range contributes completion evidence; a changed representation is
-        # fatal for the entire task, even if a later request would succeed.
+        # Ghost owns retries and completion. Client disconnects leave this
+        # request cancelled; only a changed representation is fatal for the
+        # task, even if another request would later succeed.
       ensure
         close_source(source) if source
         @mutex.synchronize do
@@ -683,7 +690,16 @@ class CurlGhd
       end
     end
 
-    def receive_body(source, socket, length, chunked: false)
+    def write_body(socket, bytes, range_evidence)
+      return unless socket && bytes && !bytes.empty?
+
+      written = socket.write(bytes)
+      # Any validated upstream body byte is evidence, including a one-byte
+      # response's withheld tail. Wait and output checks own completeness.
+      @mutex.synchronize { @range_body_verified = true } if range_evidence && written.positive?
+    end
+
+    def receive_body(source, socket, length, chunked: false, range_evidence: false)
       received = 0
       tail = nil
       if length
@@ -694,7 +710,7 @@ class CurlGhd
             tail = bytes.byteslice(-1, 1)
             bytes = bytes.byteslice(0, bytes.bytesize - 1)
           end
-          socket.write(bytes) if socket && !bytes.empty?
+          write_body(socket, bytes, range_evidence)
           @mutex.synchronize { @last_transfer = clock }
         end
         raise TransferError, "relay-body" unless source.body.read(1).nil?
@@ -715,7 +731,7 @@ class CurlGhd
 
       # Withhold the last byte (or chunk terminator) until curl has exited and
       # its jar has been written, so Ghost cannot accept a failed source body.
-      socket.write(tail) if socket && tail
+      write_body(socket, tail, range_evidence)
       socket.write("0\r\n\r\n") if socket && chunked
       received
     rescue EOFError
@@ -724,20 +740,6 @@ class CurlGhd
       raise TransferError.new("upstream-curl", code)
     end
 
-    def mark_complete(range)
-      @mutex.synchronize do
-        merged = []
-        (@coverage + [[range.first, range.last]]).sort_by(&:first).each do |first, last|
-          if merged.empty? || first > merged.last.last + 1
-            merged << [first, last]
-          else
-            merged.last[1] = [merged.last.last, last].max
-          end
-        end
-        @coverage = merged
-        @changed.broadcast
-      end
-    end
 
     def request(socket)
       line = socket.gets("\n", HEADER_LIMIT)
