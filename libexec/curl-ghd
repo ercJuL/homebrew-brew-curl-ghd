@@ -2,41 +2,40 @@
 # frozen_string_literal: true
 
 require "digest"
+require "fiddle"
 require "json"
 require "open3"
 require "securerandom"
 require "socket"
+require "tempfile"
 require "time"
 require "timeout"
-require "tmpdir"
 require "uri"
 require_relative "ghost-instance"
 
-# Homebrew selects this program instead of curl. Plain file downloads are
-# fetched by Ghost Downloader from a single-use loopback relay. Every request
-# the relay serves is an independent native-curl transfer of the one upstream
-# URL, so TLS verification, redirect policy and proxies keep curl's semantics.
-# Everything else, and any abnormal Ghost outcome, is executed as the original
-# curl command.
+# curl owns the single upstream transfer, including stdin, authentication,
+# redirects and cookies. Ghost sees only a replayable loopback response and
+# writes directly to the caller's output. No completed file is moved or linked.
 class CurlGhd
   class Fallback < StandardError; end
+  class TransferError < StandardError
+    attr_reader :code
+
+    def initialize(message, code = 23)
+      super(message)
+      @code = code
+    end
+  end
 
   PREFIX = "HOMEBREW_BREW_CURL_GHD_"
   FLAGS = %w[--globoff -g --fail -f --silent -s --show-error -S --progress-bar --no-progress-meter].freeze
-  NETWORK_ENV = %w[http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
-                   CURL_CA_BUNDLE CURL_SSL_BACKEND SSL_CERT_FILE SSL_CERT_DIR SSLKEYLOGFILE].freeze
-  PRIVATE_QUERY_KEY = /auth|token|signature|credential|password|secret|api[-_]?key|^sig$|^key$|^x-amz-|^x-goog-/i
-  BLOB_COMPONENT = %r{\A[a-z0-9][a-z0-9+._-]*\z}
-  BLOB_PATH = %r{\A/v2/homebrew/core/((?:[a-z0-9][a-z0-9+._-]*/)+)blobs/sha256:([0-9a-f]{64})\z}
-  ANONYMOUS_BEARER = "Authorization: Bearer QQ=="
-  ANONYMOUS_INPUT = "#{ANONYMOUS_BEARER}\n"
+  BLOB_PATH = %r{\A/v2/homebrew/core/(?:[a-z0-9][a-z0-9+._-]*/)+blobs/sha256:([0-9a-f]{64})\z}
 
   def initialize(args)
     @original = args
     @curl = ENV.fetch("#{PREFIX}REAL_CURL", "/usr/bin/curl")
     @ghd = ENV["#{PREFIX}GHD"]
     @curl_options = []
-    @stdin_prefix = nil
   end
 
   def run
@@ -50,15 +49,30 @@ class CurlGhd
       download
       record("backend=ghd outcome=published")
       return 0
+    rescue TransferError => e
+      record("backend=ghd outcome=failed reason=#{e.message}")
+      warn "curl-ghd: transfer failed (#{e.message}). Check Ghost and retry the download."
+      return e.code
     rescue Fallback, GhostInstance::Unavailable => e
+      return transfer_failure(e.message) if @claimed
+
       record("backend=curl reason=#{e.message}")
-    rescue SystemCallError, IOError, ArgumentError
+    rescue SystemCallError, IOError, ArgumentError, Timeout::Error
+      return transfer_failure("local-io") if @claimed
+
       record("backend=curl reason=local-io")
     end
-    exec_curl
+    # Nothing has read stdin or contacted the origin on a fallback path.
+    exec([@curl, @curl], *@original)
   end
 
   private
+
+  def transfer_failure(reason)
+    record("backend=ghd outcome=failed reason=#{reason}")
+    warn "curl-ghd: transfer failed (#{reason}). Check Ghost and retry the download."
+    23
+  end
 
   def record(message)
     warn "curl-ghd: #{message}" if ENV["#{PREFIX}DEBUG"] == "1"
@@ -71,7 +85,7 @@ class CurlGhd
       file.write("curl-ghd: #{message}\n") if stat.file? && stat.uid == Process.uid && (stat.mode & 0o077).zero?
     end
   rescue SystemCallError, IOError, ArgumentError
-    # Diagnostics are optional and never affect curl's exit status.
+    # Diagnostics never change the transfer's exit status.
   end
 
   def parse
@@ -80,157 +94,171 @@ class CurlGhd
 
     until args.empty?
       case option = args.shift
-      when *FLAGS then next
+      when *FLAGS
+        @fail = true if %w[--fail -f].include?(option)
+        @globoff = true if %w[--globoff -g].include?(option)
+        @curl_options << option
       when "--remote-time", "-R" then @remote_time = true
-      when "--location", "-L" then @location = true
+      when "--location", "-L"
+        @location = true
+        @curl_options << option
       when "--output", "-o"
         raise Fallback, "multiple-outputs" if @output
+
         @output = args.shift || raise(Fallback, "missing-value")
-      when "--user-agent", "-A"
-        value = args.shift
-        raise Fallback, "user-agent" unless value&.match?(/\A[ -~]+\z/)
-        @curl_options.concat(["--user-agent", value])
-      when "--header", "-H"
-        value = args.shift
-        if value == "@-"
-          raise Fallback, "multiple-stdin-headers" if @stdin_header
-          @stdin_header = true
-        else
-          raise Fallback, "unsupported-header" unless value&.match?(/\AAccept-Language: en\z/i)
-          @curl_options.concat(["--header", value])
-        end
-      when "--cookie", "-b"
-        raise Fallback, "unsupported-cookie" unless args.shift == File::NULL
-        @curl_options.concat(["--cookie", File::NULL])
+      when "--user-agent", "-A", "--header", "-H", "--cookie", "-b", "--cookie-jar", "-c"
+        value = args.shift || raise(Fallback, "missing-value")
+        # curl itself reads @files and @- and preserves duplicate header order.
+        # Newlines inside individual argv headers are not normal HTTP fields.
+        raise Fallback, "invalid-value" if value.match?(/[\x00\r\n]/)
+        raise Fallback, "cookie-jar-stdout" if %w[--cookie-jar -c].include?(option) && value == "-"
+
+        @curl_options.concat([option, value])
       when "--proto-redir"
-        raise Fallback, "redirect-policy" unless args.shift == "=https"
-        @secure_redirects = true
+        value = args.shift || raise(Fallback, "missing-value")
+        raise Fallback, "redirect-policy" unless %w[=https =http,https].include?(value)
+
+        @curl_options.concat([option, value])
       when "--retry"
-        raise Fallback, "retry-value" unless args.shift&.match?(/\A[0-9]+\z/)
+        value = args.shift
+        raise Fallback, "retry-value" unless value&.match?(/\A[0-9]+\z/)
+
+        @retry = value.to_i
+        @curl_options.concat([option, value])
       when "--continue-at", "-C" then raise Fallback, "resume"
       when "--"
         raise Fallback, "unsupported-option" unless args.size == 1 && !@url
+
         @url = args.shift
       when /\A-/ then raise Fallback, "unsupported-option"
       else
         raise Fallback, "multiple-urls" if @url
+
         @url = option
       end
     end
 
     raise Fallback, "non-file-request" unless @location && @url && @output && !@output.empty? && @output != "-"
-    raise Fallback, "url" unless @url.match?(%r{\Ahttps?://}) && !@url.match?(/[[:space:][:cntrl:]{}\[\]\\]/)
+    raise Fallback, "url" unless @url.match?(%r{\Ahttps?://}) && !@url.match?(/[[:space:][:cntrl:]\\]/)
+
     uri = URI.parse(@url)
-    raise Fallback, "url" unless uri.host && !uri.userinfo && !uri.fragment && !uri.path.match?(/\.torrent\z/i)
-    if uri.query && URI.decode_www_form(uri.query).any? { |key, _| PRIVATE_QUERY_KEY.match?(key) }
-      raise Fallback, "private-url"
+    raise Fallback, "url" unless uri.host && !uri.path.match?(/\.torrent\z/i)
+    if !@globoff && [uri.path, uri.query, uri.fragment].compact.any? { |part| part.match?(/[{}\[\]]/) }
+      raise Fallback, "url-glob"
     end
-    @secure_redirects ||= uri.scheme == "https"
-    raise Fallback, "curl-network-configuration" if NETWORK_ENV.any? { |key| !ENV.fetch(key, "").empty? }
+    # A pipe cannot rewind an error body on retry. With --fail curl suppresses
+    # those bodies, allowing transient HTTP failures before the final response.
+    raise Fallback, "retry-body" if @retry.to_i.positive? && !@fail
 
     @name = File.basename(@output)
     raise Fallback, "output-name" if @name.match?(/\A-|[[:cntrl:]]/) || %w[. ..].include?(@name) || @output.end_with?("/")
-    @output = File.absolute_path(@output)
-    raise Fallback, "existing-output" if File.exist?(@output) || File.symlink?(@output)
+
+    @folder = File.realpath(File.dirname(@output))
+    @output = File.join(@folder, @name)
+    @parent_identity = identity(File.stat(@folder))
+    raise TransferError, "existing-output" if occupied?(@output) || occupied?("#{@output}.ghd")
     raise Fallback, "missing-ghd" unless @ghd && @ghd.start_with?("/") && File.file?(@ghd) && File.executable?(@ghd)
+
     @ghost_instance = GhostInstance.new
     @ghost_instance.environment
-    anonymous_blob(uri)
+    @digest = uri.path[BLOB_PATH, 1] if uri.scheme == "https" && uri.host == "ghcr.io" && uri.port == 443
   rescue URI::Error
     raise Fallback, "url"
   end
 
-  # Homebrew passes the fixed public GHCR token through `--header @-`. Only the
-  # canonical public blob URL with exactly that one line may use it. The token
-  # is never given to Ghost, logged, or copied into another environment.
-  def anonymous_blob(uri)
-    return unless @stdin_header
-
-    names, digest = uri.path[BLOB_PATH, 1], uri.path[BLOB_PATH, 2]
-    unless uri.scheme == "https" && uri.host == "ghcr.io" && uri.port == 443 && digest && uri.query.nil? &&
-           names.split("/").all? { |name| name.match?(BLOB_COMPONENT) }
-      raise Fallback, "stdin-header-scope"
-    end
-    raise Fallback, "stdin-header-tty" if STDIN.tty?
-
-    # Keep every consumed byte: a fallback must replay the original input.
-    @stdin_prefix = read_stdin(ANONYMOUS_INPUT.bytesize + 1)
-    raise Fallback, "stdin-header-value" unless @stdin_prefix == ANONYMOUS_INPUT
-
-    @digest = digest
+  def occupied?(path)
+    File.exist?(path) || File.symlink?(path)
   end
 
-  def read_stdin(limit)
-    buffer = +"".b
-    while buffer.bytesize < limit
-      begin
-        chunk = STDIN.read(limit - buffer.bytesize)
-      rescue SystemCallError, IOError
-        raise Fallback, "stdin-unavailable" if buffer.empty?
-
-        break
-      end
-      break if chunk.nil? || chunk.empty?
-
-      buffer << chunk
-    end
-    buffer
+  def identity(stat)
+    [stat.dev, stat.ino]
   end
 
-  # Unread input stays on the inherited descriptor. Only consumed bytes are
-  # recombined ahead of the remainder, and curl still owns the exit status.
-  def exec_curl
-    if @stdin_prefix
-      reader, writer = IO.pipe
-      pid = fork do
-        reader.close
-        begin
-          writer.write(@stdin_prefix)
-          IO.copy_stream(STDIN, writer)
-        rescue SystemCallError, IOError
-          # curl may exit without reading the rest of its header input.
-        ensure
-          writer.close
-        end
-        exit!(0)
-      end
-      writer.close
-      STDIN.reopen(reader)
-      reader.close
-      Process.detach(pid)
-    end
-    exec([@curl, @curl], *@original)
+  def same_parent?
+    identity(File.stat(@folder)) == @parent_identity && File.realpath(@folder) == @folder
   end
 
   def download
-    relay = Relay.new(@curl, @curl_options, @url, @secure_redirects, @digest, method(:record))
-    Dir.mktmpdir(".brew-curl-ghd-", File.dirname(@output)) do |dir|
-      begin
-        relay.start
-        reply, status = Open3.capture2(@ghost_instance.environment, @ghd, "add", relay.url, "--folder", dir, "--name", @name,
-                                        stdin_data: "", err: File::NULL)
-        raise Fallback, "ghd-add" unless status.success?
-        wait_for_task(task_id(reply), relay)
-      ensure
-        relay.stop
-      end
-      raise Fallback, "relay-incomplete" unless relay.complete?
-
-      staged = File.join(dir, @name)
-      stat = File.lstat(staged)
-      unless stat.file? && stat.uid == Process.uid && stat.nlink == 1 && stat.size == relay.size &&
-             (Dir.children(dir) - [@name, "#{@name}.ghd"]).empty?
-        raise Fallback, "ghd-output"
-      end
-      raise Fallback, "ghd-checksum" if @digest && Digest::SHA256.file(staged).hexdigest != @digest
-
-      File.chmod(0o666 & ~File.umask, staged)
-      mtime = @remote_time && relay.mtime
-      File.utime(stat.atime, mtime || Time.now, staged)
-      # This publishes the complete inode atomically and cannot overwrite a
-      # competing writer. The private name is removed when the block exits.
-      File.link(staged, @output)
+    # An exclusive sibling claim coordinates adapters even when the caller uses
+    # a symlinked parent. Never fall back to an overwriting curl after claiming.
+    # Case and Unicode aliases share a claim on macOS filesystems. On a case
+    # sensitive volume this conservatively serializes distinct spelling too.
+    lock_key = @name.downcase.unicode_normalize(:nfd)
+    lock_path = File.join(@folder, ".brew-curl-ghd-#{Digest::SHA256.hexdigest(lock_key)}.lock")
+    begin
+      lock = File.open(lock_path, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0o600)
+    rescue Errno::EEXIST
+      raise TransferError, "output-busy"
     end
+    @claimed = true
+    lock_identity = identity(lock.stat)
+    begin
+      raise TransferError, "output-changed" unless same_parent? && !occupied?(@output) && !occupied?("#{@output}.ghd")
+
+      relay = Relay.new(@curl, @curl_options, @url, @fail, method(:record))
+      relay.start
+      # Origin I/O may already have changed a cookie jar. Every failure from
+      # here on is final, including an add error or a malformed add response.
+      raise TransferError, "output-changed" unless same_parent? && !occupied?(@output) && !occupied?("#{@output}.ghd")
+
+      reply, status = Open3.capture2(@ghost_instance.environment, @ghd, "add", relay.url,
+                                    "--folder", @folder, "--name", @name, stdin_data: "", err: File::NULL)
+      raise TransferError, "ghd-add" unless status.success?
+
+      id, actual_name = task_result(reply)
+      wait_for_task(id, relay)
+      relay.finish
+      raise TransferError, "ghd-name" unless actual_name == @name
+      raise TransferError, "relay-incomplete" unless relay.complete?
+
+      validate_output(relay)
+    ensure
+      relay&.stop
+      lock.close
+      # Remove only this claim's unchanged inode. No partial download, sidecar,
+      # foreign lock or other Ghost task is ever cleaned up by the adapter.
+      begin
+        File.unlink(lock_path) if identity(File.lstat(lock_path)) == lock_identity
+      rescue Errno::ENOENT
+        # Someone removed the claim; never touch a replacement.
+      end
+    end
+  end
+
+  def validate_output(relay)
+    raise TransferError, "output-changed" unless same_parent?
+
+    File.open(@output, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+      stat = file.stat
+      unless stat.file? && stat.uid == Process.uid && stat.nlink == 1 && stat.size == relay.size
+        raise TransferError, "ghd-output"
+      end
+      sha = Digest::SHA256.new
+      while (bytes = file.read(65_536))
+        sha.update(bytes)
+      end
+      digest = sha.hexdigest
+      raise TransferError, "ghd-checksum" unless digest == relay.digest && (!@digest || digest == @digest)
+      raise TransferError, "output-changed" unless identity(File.lstat(@output)) == identity(stat) && same_parent?
+
+      file.chmod(0o666 & ~File.umask)
+      set_mtime(file, stat.atime, (@remote_time && relay.mtime) || Time.now)
+      raise TransferError, "output-changed" unless identity(File.lstat(@output)) == identity(stat) && same_parent?
+    end
+  end
+
+  def set_mtime(file, atime, mtime)
+    # GhostInstance limits production use to macOS. Its supported 64-bit ABI
+    # stores both members of timespec as native longs. File.utime(File) in
+    # system Ruby reopens the pathname and would mutate a raced replacement.
+    raise TransferError, "remote-time-platform" unless Fiddle::SIZEOF_LONG == 8
+
+    function = Fiddle::Function.new(Fiddle::Handle::DEFAULT["futimens"],
+                                    [Fiddle::TYPE_INT, Fiddle::TYPE_VOIDP], Fiddle::TYPE_INT)
+    times = [atime.to_i, atime.nsec, mtime.to_i, mtime.nsec].pack("l!4")
+    raise TransferError, "remote-time" unless function.call(file.fileno, times).zero?
+  rescue Fiddle::DLError
+    raise TransferError, "remote-time-platform"
   end
 
   def wait_for_task(id, relay)
@@ -239,11 +267,12 @@ class CurlGhd
       finished = Process.waitpid2(pid, Process::WNOHANG)
       if finished
         pid = nil
-        raise Fallback, "ghd-wait" unless finished.last.success?
+        raise TransferError.new("ghd-wait", finished.last.exitstatus || 1) unless finished.last.success?
 
         return
       end
-      raise Fallback, "ghd-idle" if relay.idle?
+      relay.check_failure
+      raise TransferError.new("ghd-idle", 28) if relay.idle?
 
       sleep 0.2
     end
@@ -251,8 +280,7 @@ class CurlGhd
     reap(pid) if pid
   end
 
-  # Bounded cleanup for the one direct child this process started. It never
-  # signals anything else, so Ghost and other tasks are untouched.
+  # Only the direct CLI child is signalled; never stop Ghost or enumerate tasks.
   def reap(pid)
     %w[TERM KILL].each do |signal|
       begin
@@ -260,65 +288,79 @@ class CurlGhd
       rescue Errno::ESRCH
         break
       end
-      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2
       20.times do
-        _, status = Process.waitpid2(pid, Process::WNOHANG)
-        return if status
-
-        break if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+        return if Process.waitpid2(pid, Process::WNOHANG)
 
         sleep 0.1
       end
     end
     Process.detach(pid)
   rescue Errno::ECHILD
-    # The child was reaped by the polling loop or the wait above.
+    nil
   end
 
-  def task_id(reply)
+  def task_result(reply)
     data = JSON.parse(reply)
     result = data["result"] if data.is_a?(Hash) && !data.key?("error")
     item = result.first if result.is_a?(Array) && result.size == 1
     id = item["taskId"] if item.is_a?(Hash)
-    raise Fallback, "ghd-result" unless id.is_a?(String) && id.match?(/\Atsk_[a-zA-Z0-9_-]{1,128}\z/)
+    raise TransferError, "ghd-result" unless id.is_a?(String) && id.match?(/\Atsk_[a-zA-Z0-9_-]{1,128}\z/)
 
-    id
+    [id, item["name"]]
   rescue JSON::ParserError
-    raise Fallback, "ghd-result"
+    raise TransferError, "ghd-result"
   end
 
-  # One fixed upstream URL per download. Header, size and validator facts come
-  # from a one-byte curl range probe; every following request is checked
-  # against them before any byte reaches Ghost.
+  # One native response feeds an unlinked, private replay buffer as it arrives.
+  # Ghost may probe, range, retry or open several local connections, without
+  # repeating an authenticated request or changing the curl cookie engine.
   class Relay
+    HEADER_LIMIT = 65_536
     MAX_CONNECTIONS = 16
-    HEADER_LIMIT = 32_768
-    ATTEMPTS = 3
     IDLE_SECONDS = 90
-    Response = Struct.new(:code, :length, :range, :etag, :mtime)
-    Link = Struct.new(:output, :waiter)
+    attr_reader :url, :size, :mtime, :digest
 
-    attr_reader :url, :size, :mtime
-
-    def initialize(curl, options, upstream, secure_redirects, digest, log)
-      protocols = secure_redirects ? "=https" : "=http,https"
-      @command = [curl, "--disable", "--globoff", "--silent", "--include", "--no-buffer", "--location",
-                  "--proto", "=http,https", "--proto-redir", protocols, "--connect-timeout", "10",
-                  "--speed-limit", "1", "--speed-time", "25", *options]
-      @upstream = upstream
-      @digest = digest
+    def initialize(curl, options, upstream, fail_http, log)
+      @command = [curl, "--disable", *options, "--include", "--no-buffer", "--suppress-connect-headers",
+                  "--proto", "=http,https", "--", upstream]
+      @fail_http = fail_http
       @log = log
-      @workers = []
       @mutex = Mutex.new
+      @changed = ConditionVariable.new
+      @available = 0
       @bytes_delivered = 0
-      @last_transfer = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @clients = []
+      @workers = []
+      @last_transfer = clock
     end
 
     def start
-      @metadata = probe
-      @size = @metadata.range ? @metadata.range.last : @metadata.length
-      @mtime = @metadata.mtime
-      @ranges = @metadata.code == 206 && ((@metadata.etag && !@metadata.etag.start_with?("W/")) || @mtime)
+      @buffer = Tempfile.create("brew-curl-ghd-relay-")
+      @buffer.binmode
+      File.unlink(@buffer.path)
+      @body, writer = IO.pipe
+      begin
+        @pid = Process.spawn(*@command, in: STDIN, out: writer, err: File::NULL)
+      ensure
+        writer.close
+      end
+      @waiter = Process.detach(@pid)
+      @body.binmode
+      begin
+        Timeout.timeout(IDLE_SECONDS) { read_response }
+      rescue EOFError, TransferError, Timeout::Error
+        # curl's actual failure (TLS, HTTP, DNS, etc.) has priority over a
+        # missing header. A live, malformed/hung source is stopped in ensure.
+        if @waiter.join(0.2) && !@waiter.value.success?
+          raise TransferError.new("upstream-curl", @waiter.value.exitstatus || 1)
+        end
+        raise TransferError, "relay-upstream"
+      end
+      @producer = Thread.new { receive }
+      # Lengthless/chunked responses need a completed replay buffer to expose
+      # an accurate size to Ghost. Known lengths are served while downloading.
+      finish unless @size
+      check_failure
       @server = TCPServer.new("127.0.0.1", 0)
       @server.listen(MAX_CONNECTIONS)
       @target = "/#{SecureRandom.hex(24)}/asset.bin"
@@ -327,109 +369,194 @@ class CurlGhd
       @acceptor = Thread.new { accept }
     end
 
-    def stop
-      return unless @server
+    def finish
+      @mutex.synchronize do
+        until @finished
+          raise TransferError.new("upstream-idle", 28) if clock - @last_transfer > IDLE_SECONDS
 
-      @server.close
-      @acceptor&.join
-      @workers.each(&:join)
+          @changed.wait(@mutex, 0.2)
+        end
+      end
+      check_failure
+    end
+
+    def check_failure
+      code = @mutex.synchronize { @failure }
+      raise TransferError.new("upstream-curl", code) if code
     end
 
     def complete?
-      @bytes_delivered >= @size
+      @mutex.synchronize { @finished && !@failure && @bytes_delivered >= @size }
     end
 
     def idle?
-      @mutex.synchronize { Process.clock_gettime(Process::CLOCK_MONOTONIC) - @last_transfer > IDLE_SECONDS }
+      @mutex.synchronize { clock - @last_transfer > IDLE_SECONDS }
+    end
+
+    def stop
+      @mutex.synchronize do
+        @stopping = true
+        @changed.broadcast
+        @clients.each { |client| client.close rescue nil }
+      end
+      @server&.close
+      @acceptor&.join
+      @workers.each(&:join)
+      if @waiter&.alive?
+        begin
+          Process.kill("TERM", @pid)
+          unless @waiter.join(2)
+            Process.kill("KILL", @pid)
+            @waiter.join(2)
+          end
+        rescue Errno::ESRCH
+          # The native curl exited between the check and the signal.
+        end
+      end
+      @body&.close unless @body&.closed?
+      @producer&.join
+      @buffer&.close
     end
 
     private
 
+    def clock
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
+    def read_response
+      128.times do
+        line = @body.gets("\n", HEADER_LIMIT)
+        raise EOFError unless line
+
+        code = line[/\AHTTP\/\d(?:\.\d)? (\d{3})(?: |\r?\n)/, 1].to_i
+        raise TransferError, "relay-upstream" if code.zero?
+
+        headers = read_headers(@body, HEADER_LIMIT)
+        next if (100..199).cover?(code) || ([301, 302, 303, 307, 308].include?(code) && headers["location"].size == 1)
+        next if @fail_http && code >= 400
+
+        lengths = headers["content-length"]
+        if headers["transfer-encoding"].empty? && lengths.size == 1 && lengths.first.match?(/\A[0-9]{1,18}\z/)
+          @size = lengths.first.to_i
+        end
+        begin
+          @mtime = Time.httpdate(headers["last-modified"].first) if headers["last-modified"].size == 1
+        rescue ArgumentError
+          # Like curl --remote-time, ignore an unusable timestamp.
+        end
+        return
+      end
+      raise TransferError, "relay-redirects"
+    end
+
+    def receive
+      sha = Digest::SHA256.new
+      begin
+        loop do
+          bytes = @body.readpartial(65_536)
+          @buffer.write(bytes)
+          @buffer.flush
+          sha.update(bytes)
+          @mutex.synchronize do
+            @available += bytes.bytesize
+            @last_transfer = clock
+            @changed.broadcast
+          end
+        end
+      rescue EOFError
+        status = @waiter.value
+        @mutex.synchronize do
+          @failure = status.exitstatus || 1 unless status.success?
+          @failure ||= 18 if @size && @available != @size
+          @size ||= @available
+          @digest = sha.hexdigest
+        end
+      rescue IOError, SystemCallError
+        @mutex.synchronize { @failure ||= 23 }
+      ensure
+        @mutex.synchronize do
+          @finished = true
+          @changed.broadcast
+        end
+      end
+    end
+
     def accept
       loop do
-        socket = @server.accept
-        @workers.select!(&:alive?)
-        if @workers.size >= MAX_CONNECTIONS
-          socket.close
-        else
-          @workers << Thread.new(socket) { |client| serve(client) }
+        client = @server.accept
+        @mutex.synchronize do
+          @workers.select!(&:alive?)
+          if @stopping || @workers.size >= MAX_CONNECTIONS
+            client.close
+          else
+            @clients << client
+            @workers << Thread.new(client) { |socket| serve(socket) }
+          end
         end
       end
     rescue IOError, Errno::EBADF
-      # The caller closed this single-use listener.
+      # This invocation's listener has been closed.
     end
 
     def serve(socket)
       committed = false
       method, target, version, headers = Timeout.timeout(8) { request(socket) }
-      unless %w[GET HEAD].include?(method) && target == @target && %w[HTTP/1.0 HTTP/1.1].include?(version) &&
-             headers["host"] == [@authority]
+      unless %w[GET HEAD].include?(method) && target == @target && %w[HTTP/1.0 HTTP/1.1].include?(version) && headers["host"] == [@authority]
         reply(socket, "404 Not Found", ["Content-Length: 0"])
         return
       end
-
       range = requested_range(headers["range"])
       if range == :invalid
         reply(socket, "416 Range Not Satisfiable", ["Content-Range: bytes */#{@size}", "Content-Length: 0"])
         return
       end
-      range = nil unless @ranges
-      @log.call("relay=#{method == 'GET' ? (range ? 'range' : 'full') : 'head'}")
-      response_headers = ["Content-Type: application/octet-stream", "Content-Length: #{range ? range.size : @size}"]
-      response_headers << "Accept-Ranges: bytes" if @ranges
-      response_headers << "Last-Modified: #{@mtime.httpdate}" if @mtime
-      response_headers << "ETag: #{@metadata.etag}" if @metadata.etag
-      response_headers << "Content-Range: bytes #{range.first}-#{range.last}/#{@size}" if range
-      response_status = range ? "206 Partial Content" : "200 OK"
-      if method == "HEAD"
-        reply(socket, response_status, response_headers)
-        return
-      end
+      @log.call("relay=#{method == 'HEAD' ? 'head' : (range ? 'range' : 'full')}")
+      first, length = range ? [range.first, range.size] : [0, @size]
+      fields = ["Content-Type: application/octet-stream", "Content-Length: #{length}", "Accept-Ranges: bytes"]
+      fields << "Last-Modified: #{@mtime.httpdate}" if @mtime
+      fields << "Content-Range: bytes #{range.first}-#{range.last}/#{@size}" if range
+      check_failure
+      reply(socket, range ? "206 Partial Content" : "200 OK", fields)
+      committed = true
+      return if method == "HEAD"
 
-      # A range-capable origin may omit Content-Length on a plain GET, so the
-      # upstream request is bounded by the probed size and still verified.
-      upstream_range = range
-      upstream_range ||= (0..(@size - 1)) if @ranges
-      attempt = 0
-      begin
-        attempt += 1
-        with_upstream(upstream_range && "#{upstream_range.first}-#{upstream_range.last}", range ? range.size : @size) do |response, body, waiter|
-          committed = true
-          reply(socket, response_status, response_headers)
-          received = 0
-          while received < response.length
-            bytes = body.readpartial([response.length - received, 65_536].min)
-            socket.write(bytes)
-            received += bytes.bytesize
-            @mutex.synchronize { @last_transfer = Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+      offset = first
+      while offset < first + length
+        count = @mutex.synchronize do
+          while @available <= offset && !@finished && !@stopping
+            @changed.wait(@mutex, 0.5)
+            raise TransferError.new("upstream-idle", 28) if clock - @last_transfer > IDLE_SECONDS
           end
-          raise Fallback, "relay-body" unless waiter.value.success?
+          raise TransferError, "relay-body" if @stopping || @failure || @available <= offset
 
-          @mutex.synchronize { @bytes_delivered += received }
+          [65_536, @available - offset, first + length - offset].min
         end
-      rescue Fallback, IOError, EOFError => e
-        # Retrying is only safe while nothing has been written to the client.
-        retry if !committed && attempt < ATTEMPTS
+        bytes = @buffer.pread(count, offset)
+        raise TransferError, "relay-body" unless bytes.bytesize == count
 
-        @log.call("relay=#{e.is_a?(Fallback) ? e.message : 'io-error'}")
-        begin
-          reply(socket, "502 Bad Gateway", ["Content-Length: 0"]) unless committed
-        rescue SystemCallError, IOError
-          # The downloader has already disconnected.
-        end
+        socket.write(bytes)
+        offset += count
+        @mutex.synchronize { @last_transfer = clock }
       end
-    rescue SystemCallError, Timeout::Error
-      # Ghost may close early after reading only the headers it needs.
+      @mutex.synchronize { @bytes_delivered += length }
+    rescue TransferError, EOFError, SystemCallError, IOError, Timeout::Error
+      begin
+        reply(socket, "502 Bad Gateway", ["Content-Length: 0"]) unless committed
+      rescue SystemCallError, IOError
+        # The downloader may already have disconnected.
+      end
     ensure
-      socket.close
+      socket.close rescue nil
+      @mutex.synchronize { @clients.delete(socket) }
     end
 
     def request(socket)
       line = socket.gets("\n", HEADER_LIMIT)
-      raise Fallback, "relay-request" unless line && line.bytesize < HEADER_LIMIT
+      raise TransferError, "relay-request" unless line && line.bytesize < HEADER_LIMIT
 
       method, target, version, extra = line.split
-      raise Fallback, "relay-request" if extra
+      raise TransferError, "relay-request" if extra
 
       [method, target, version, read_headers(socket, HEADER_LIMIT - line.bytesize)]
     end
@@ -438,12 +565,12 @@ class CurlGhd
       headers = Hash.new { |hash, key| hash[key] = [] }
       loop do
         line = io.gets("\n", remaining)
-        raise Fallback, "relay-headers" unless line && line.bytesize < remaining && line.end_with?("\n")
+        raise TransferError, "relay-headers" unless line && line.bytesize < remaining && line.end_with?("\n")
         return headers if line == "\r\n" || line == "\n"
 
         remaining -= line.bytesize
         field = line.match(/\A([!#$%&'*+.^_`|~0-9A-Za-z-]+):([^\r\n]*)\r?\n\z/)
-        raise Fallback, "relay-headers" unless field
+        raise TransferError, "relay-headers" unless field
 
         headers[field[1].downcase] << field[2].strip
       end
@@ -456,152 +583,13 @@ class CurlGhd
       bounds = values.first.match(/\Abytes=([0-9]{1,18})-([0-9]{0,18})\z/i)
       return :invalid unless bounds
 
-      start = bounds[1].to_i
-      finish = bounds[2].empty? ? @size - 1 : [bounds[2].to_i, @size - 1].min
-      start <= finish ? (start..finish) : :invalid
+      first = bounds[1].to_i
+      last = bounds[2].empty? ? @size - 1 : [bounds[2].to_i, @size - 1].min
+      first <= last ? (first..last) : :invalid
     end
 
-    def reply(socket, status, headers)
-      socket.write("HTTP/1.1 #{status}\r\nConnection: close\r\n#{headers.join("\r\n")}\r\n\r\n")
-    end
-
-    def probe
-      attempt = 0
-      begin
-        attempt += 1
-        with_upstream("0-0", 1, probe: true) do |response, body, waiter|
-          if response.code == 206
-            raise Fallback, "relay-probe" unless response.range && response.range[0, 2] == [0, 0] &&
-                                                response.range.last.positive? && response.length == 1 &&
-                                                body.read(2)&.bytesize == 1 && waiter.value.success?
-          elsif response.code != 200 || response.range
-            raise Fallback, "relay-probe"
-          end
-          return response
-        end
-      rescue Fallback
-        retry if attempt < ATTEMPTS
-
-        raise
-      end
-    end
-
-    # Runs one native curl transfer and yields only a verified file response.
-    def with_upstream(range, expected_length, probe: false)
-      args = @command.dup
-      args.concat(["--max-time", "30"]) if probe
-      args.concat(["--range", range]) if range
-      config = +""
-      if @digest
-        # curl keeps this header on the original host and drops Authorization
-        # when a redirect leaves it.
-        args.concat(["--config", "-"])
-        config = "header = \"#{CurlGhd::ANONYMOUS_BEARER}\"\n"
-      end
-      args.concat(["--", @upstream])
-      input, output, waiter = Open3.popen2(*args, err: File::NULL)
-      link = Link.new(output, waiter)
-      begin
-        input.write(config)
-        input.close
-        response = read_response(output)
-        # The probe accepts either a real 206 or a plain 200 and validates its
-        # own body. Real transfers must match the established representation.
-        unless probe
-          unless response.length == expected_length &&
-                 (range ? expected_range?(response.range, range) : response.range.nil?)
-            raise Fallback, "relay-representation-changed"
-          end
-          if @metadata && (response.etag != @metadata.etag || response.mtime != @metadata.mtime)
-            raise Fallback, "relay-representation-changed"
-          end
-        end
-
-        yield response, output, waiter
-      ensure
-        close(link)
-      end
-    end
-
-    # The one-byte probe establishes the representation; later requests must
-    # describe the exact same bytes of it. The probe itself has no total yet.
-    def expected_range?(range, requested)
-      first, last = requested.split("-").map(&:to_i)
-      return range && range[0, 2] == [first, last] if @metadata.nil?
-
-      range == [first, last, size_for]
-    end
-
-    def size_for
-      @metadata.range ? @metadata.range.last : @metadata.length
-    end
-
-    def close(link)
-      link.output.close unless link.output.closed?
-      if link.waiter.alive?
-        begin
-          Process.kill("TERM", link.waiter.pid)
-        rescue Errno::ESRCH
-          # curl already exited.
-        end
-        begin
-          Timeout.timeout(2) { link.waiter.join }
-        rescue Timeout::Error
-          begin
-            Process.kill("KILL", link.waiter.pid)
-          rescue Errno::ESRCH
-            # curl exited just before the escalation.
-          end
-        end
-      end
-    rescue IOError, SystemCallError
-      # Closing once is enough.
-    end
-
-    def read_response(io)
-      # curl prints a header block for informational responses and each redirect.
-      53.times do
-        line = io.gets("\n", HEADER_LIMIT)
-        code = line.to_s[/\AHTTP\/\d(?:\.\d)? (\d{3})(?: |\r?\n)/, 1].to_i
-        raise Fallback, "relay-upstream" if code.zero?
-
-        headers = read_headers(io, HEADER_LIMIT)
-        next if (100..199).cover?(code) || ([301, 302, 303, 307, 308].include?(code) && headers["location"].size == 1)
-
-        return file_response(code, headers)
-      end
-      raise Fallback, "relay-redirects"
-    end
-
-    def file_response(code, headers)
-      lengths = headers["content-length"]
-      unless [200, 206].include?(code) && lengths.size == 1 && lengths.first.match?(/\A[1-9][0-9]{0,17}\z/)
-        raise Fallback, "relay-size"
-      end
-      raise Fallback, "relay-transfer-encoding" unless headers["transfer-encoding"].empty?
-      unless headers["content-encoding"].empty? || headers["content-encoding"] == ["identity"]
-        raise Fallback, "relay-encoding"
-      end
-      if headers["content-type"].any? { |value| value.match?(/bittorrent|mpegurl|dash\+xml/i) }
-        raise Fallback, "relay-content-type"
-      end
-      # Separate requests cannot share cookies set by the final response;
-      # redirect cookies already stay inside each curl process.
-      raise Fallback, "relay-cookies" unless headers["set-cookie"].empty?
-
-      ranges = headers["content-range"]
-      bounds = ranges.first&.match(/\Abytes ([0-9]{1,18})-([0-9]{1,18})\/([0-9]{1,18})\z/i)
-      raise Fallback, "relay-range" unless ranges.empty? || (ranges.size == 1 && bounds)
-
-      times = headers["last-modified"]
-      raise Fallback, "relay-mtime" if times.size > 1
-      mtime = Time.httpdate(times.first) unless times.empty?
-      tags = headers["etag"]
-      raise Fallback, "relay-etag" if tags.size > 1
-      tag = tags.first if tags.first&.match?(/\A(?:W\/)?"[\x21\x23-\x7e]{0,512}"\z/)
-      Response.new(code, lengths.first.to_i, bounds&.captures&.map(&:to_i), tag, mtime)
-    rescue ArgumentError
-      raise Fallback, "relay-mtime"
+    def reply(socket, status, fields)
+      socket.write("HTTP/1.1 #{status}\r\nConnection: close\r\n#{fields.join("\r\n")}\r\n\r\n")
     end
   end
 end
