@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "digest"
+require "etc"
 require "fiddle"
 require "json"
 require "open3"
@@ -11,6 +12,7 @@ require "time"
 require "timeout"
 require "uri"
 require_relative "ghost-instance"
+require_relative "homebrew-compat"
 
 # Ghost's ranges are streamed upstream through native curl. Stateful requests
 # use one native curl session and one Ghost body reader, without a body spool.
@@ -30,7 +32,18 @@ class CurlGhd
   FLAGS = %w[--globoff -g --fail -f --silent -s --show-error -S --progress-bar --no-progress-meter].freeze
   BLOB_PATH = %r{\A/v2/homebrew/core/(?:[a-z0-9][a-z0-9+._-]*/)+blobs/sha256:([0-9a-f]{64})\z}
 
+  class UniqueJsonObject < Hash
+    def []=(key, value)
+      raise JSON::ParserError, "duplicate-key" if key?(key)
+
+      super
+    end
+  end
   def initialize(args)
+    # Consume the per-child bridge value so it never reaches native curl or ghd.
+    @cask_request_json = ENV.delete("#{PREFIX}CASK_REQUEST")
+    @public_headers = []
+    @public_options = true
     @original = args
     @curl = ENV.fetch("#{PREFIX}REAL_CURL", "/usr/bin/curl")
     @ghd = ENV["#{PREFIX}GHD"]
@@ -51,7 +64,7 @@ class CurlGhd
     rescue TransferError => e
       record("backend=ghd outcome=failed reason=#{e.message}")
       warn "curl-ghd: transfer failed (#{e.message}). Check Ghost and retry the download."
-      return e.code
+      return @direct ? 1 : e.code
     rescue Fallback, GhostInstance::Unavailable => e
       return transfer_failure(e.message) if @claimed
 
@@ -65,12 +78,115 @@ class CurlGhd
     exec([@curl, @curl], *@original)
   end
 
+  def public_download
+    return unless @cask_request_json && @public_options && !@single_session &&
+                  ENV["HOMEBREW_NO_INSECURE_REDIRECT"].to_s.empty?
+
+    request = JSON.parse(@cask_request_json)
+    return unless request.is_a?(Hash) && request["version"] == 1 && request["resolved_url"] == @url &&
+                  request["output"] == @output && BrewCurlGhd::PublicRequest.url?(request["url"])
+
+    headers = BrewCurlGhd::PublicRequest.headers(@public_headers)
+    declared = request["headers"]
+    return unless headers && declared.is_a?(Hash) &&
+                  declared.all? { |key, value| key.is_a?(String) && value.is_a?(String) }
+    return unless BrewCurlGhd::PublicRequest.headers(declared.map { |key, value| "#{key}: #{value}" }) == declared
+    return if declared.any? { |key, value| headers.key?(key) && headers[key] != value }
+
+    headers = headers.merge(declared).each_with_object({}) { |(key, value), result| result[key.split("-").map(&:capitalize).join("-")] = value }
+    return unless public_preset?(headers)
+    return unless request["size"].nil? || (request["size"].is_a?(Integer) && request["size"] >= 0)
+
+    mtime = Time.httpdate(request["mtime"]) if request["mtime"].is_a?(String)
+    @direct = true
+    @digest = nil # Homebrew owns the final cask SHA; never reread its body here.
+    record("transport=original-url")
+    PublicDownload.new(request["url"], headers, request["size"], mtime)
+  rescue JSON::ParserError, ArgumentError
+    nil
+  end
+
+  def public_preset?(headers)
+    path = File.join(Etc.getpwuid(Process.uid).dir, "Library/Application Support/GhostDownloader/UserConfig.json")
+    return false unless File.exist?(path) || File.symlink?(path)
+
+    File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+      return false unless file.stat.file? && file.stat.uid == Process.uid && file.stat.size <= 1_048_576
+
+      config = JSON.parse(file.read(1_048_577), object_class: UniqueJsonObject)
+      return false unless config.is_a?(Hash)
+
+      section = config["Network"]
+      return false unless section.is_a?(Hash)
+
+      presets = section["HeadersPresets"]
+      presets = JSON.parse(presets, object_class: UniqueJsonObject) if presets.is_a?(String)
+      return false unless presets.is_a?(Array) && !presets.empty?
+
+      index = section.fetch("CurrentHeadersPreset", 0)
+      return false unless index.is_a?(Integer) && index >= 0
+
+      selected = presets[[index, presets.size - 1].min]
+      return false unless selected.is_a?(Hash)
+
+      preset = selected["headers"]
+      return false unless preset.is_a?(Hash) && preset.keys.all? { |key| key.is_a?(String) }
+      return false unless preset.keys.map(&:downcase).uniq.size == preset.size
+
+      safe_names = BrewCurlGhd::PublicRequest::HEADER_NAMES + %w[
+        cookie accept-encoding connection cache-control pragma dnt priority
+        upgrade-insecure-requests sec-fetch-dest sec-fetch-mode sec-fetch-site
+        sec-fetch-user sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform
+      ]
+      return false unless preset.keys.all? { |key| safe_names.include?(key.downcase) }
+
+      # Ghost merges dictionaries using exact keys. Never inherit preset values:
+      # use the actual public header or neutralize each extra key for this task.
+      preset.each_key do |key|
+        actual = headers.keys.find { |candidate| candidate.downcase == key.downcase }
+        value = actual ? headers.delete(actual) : { "accept" => "*/*", "accept-encoding" => "identity" }.fetch(key.downcase, "")
+        headers[key] = value
+      end
+      record("preset=neutralized") unless preset.empty?
+      true
+    end
+  rescue SystemCallError, IOError, JSON::ParserError
+    false
+  end
+
+  class PublicDownload
+    attr_reader :url, :headers, :size, :mtime
+
+    def initialize(url, headers, size, mtime)
+      @url, @headers, @size, @mtime = url, headers, size, mtime
+    end
+
+    def start
+      @last_progress = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
+    def observe(stat)
+      state = [stat.size, stat.mtime.to_i, stat.mtime.nsec]
+      if state != @last_state
+        @last_progress = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        @last_state = state
+      end
+    end
+    def finish; end
+    def stop; end
+    def check_failure; end
+    def idle?
+      Process.clock_gettime(Process::CLOCK_MONOTONIC) - @last_progress > Relay::IDLE_SECONDS
+    end
+    def complete?; true; end
+  end
+
   private
 
   def transfer_failure(reason)
     record("backend=ghd outcome=failed reason=#{reason}")
     warn "curl-ghd: transfer failed (#{reason}). Check Ghost and retry the download."
-    23
+    @direct ? 1 : 23
   end
 
   def record(message)
@@ -116,11 +232,18 @@ class CurlGhd
                                   (%w[--header -H].include?(option) &&
                                    (value.start_with?("@") || value.match?(/\A(?:Cookie|Range|If-[^:;]+)[:;]/i)))
 
+        case option
+        when "--header", "-H" then @public_headers << value
+        when "--user-agent", "-A" then @public_headers << "User-Agent: #{value}"
+        when "--cookie", "-b" then @public_options = false unless value == File::NULL
+        else @public_options = false
+        end
         @curl_options.concat([option, value])
       when "--proto-redir"
         value = args.shift || raise(Fallback, "missing-value")
         raise Fallback, "redirect-policy" unless %w[=https =http,https].include?(value)
 
+        @public_options = false
         @curl_options.concat([option, value])
       when "--retry"
         value = args.shift
@@ -198,14 +321,15 @@ class CurlGhd
     begin
       raise TransferError, "output-changed" unless same_parent? && !occupied?(@output) && !occupied?("#{@output}.ghd")
 
-      relay = Relay.new(@curl, @curl_options, @url, @fail, @single_session, method(:record))
+      relay = public_download || Relay.new(@curl, @curl_options, @url, @fail, @single_session, method(:record))
       relay.start
       # Origin I/O may already have changed a cookie jar. Every failure from
       # here on is final, including an add error or a malformed add response.
       raise TransferError, "output-changed" unless same_parent? && !occupied?(@output) && !occupied?("#{@output}.ghd")
 
-      reply, status = Open3.capture2(@ghost_instance.environment, @ghd, "add", relay.url,
-                                    "--folder", @folder, "--name", @name, stdin_data: "", err: File::NULL)
+      add_args = ["add", relay.url, "--folder", @folder, "--name", @name]
+      add_args.concat(relay.headers.flat_map { |key, value| ["--header", "#{key}: #{value}"] }) if @direct
+      reply, status = Open3.capture2(@ghost_instance.environment, @ghd, *add_args, stdin_data: "", err: File::NULL)
       raise TransferError, "ghd-add" unless status.success?
 
       id, actual_name = task_result(reply)
@@ -233,7 +357,7 @@ class CurlGhd
 
     File.open(@output, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
       stat = file.stat
-      unless stat.file? && stat.uid == Process.uid && stat.nlink == 1 && stat.size == relay.size
+      unless stat.file? && stat.uid == Process.uid && stat.nlink == 1 && (relay.size.nil? || stat.size == relay.size)
         raise TransferError, "ghd-output"
       end
       if @digest
@@ -247,7 +371,7 @@ class CurlGhd
       raise TransferError, "output-changed" unless identity(File.lstat(@output)) == identity(stat) && same_parent?
 
       file.chmod(0o666 & ~File.umask)
-      set_mtime(file, stat.atime, (@remote_time && relay.mtime) || Time.now)
+      set_mtime(file, stat.atime, (@remote_time && (relay.mtime || (@direct && stat.mtime))) || Time.now)
       raise TransferError, "output-changed" unless identity(File.lstat(@output)) == identity(stat) && same_parent?
     end
   end
@@ -275,12 +399,14 @@ class CurlGhd
     end
     @output_identity ||= identity(stat)
     raise TransferError, "output-changed" unless identity(stat) == @output_identity
+    stat
   end
 
   def wait_for_task(id, relay)
     pid = Process.spawn(@ghost_instance.environment, @ghd, "wait", id, in: File::NULL, out: File::NULL, err: File::NULL)
     loop do
-      observe_output
+      observed = observe_output
+      relay.observe(observed) if @direct && observed
       finished = Process.waitpid2(pid, Process::WNOHANG)
       if finished
         pid = nil

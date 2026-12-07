@@ -8,6 +8,7 @@ require "socket"
 require "tempfile"
 require "time"
 require "tmpdir"
+require "uri"
 require_relative "ghost-instance"
 
 class BrewCurlGhd
@@ -15,6 +16,126 @@ class BrewCurlGhd
 
   VERSION = "0.1.0"
   GHD_VERSIONS = %w[4.6.4 4.6.5].freeze
+  # These helpers are shared by the request bridge and its curl child. Only
+  # public, dictionary-equivalent headers can be replayed by Ghost's CLI.
+  module PublicRequest
+    HEADER_NAMES = %w[accept accept-language user-agent].freeze
+
+    def self.url?(value)
+      return false unless value.is_a?(String) && !value.match?(/[[:space:][:cntrl:]\\]/)
+
+      uri = URI.parse(value)
+      return false unless uri.is_a?(URI::HTTPS) && uri.host && !uri.userinfo
+      if uri.query
+        pairs = URI.decode_www_form(uri.query)
+        return false if pairs.empty? || pairs.map(&:first).uniq.size != pairs.size
+        return false unless pairs.all? { |key, entry| %w[download raw].include?(key) && %w[1 true].include?(entry) }
+      end
+      if uri.fragment
+        return false unless uri.fragment.match?(/\A[A-Za-z][A-Za-z0-9._-]{0,63}\z/) &&
+                            !uri.fragment.match?(/auth|token|secret|pass|sig|key|credential/i)
+      end
+      true
+    rescue URI::Error
+      false
+    end
+
+    def self.headers(values)
+      return unless values.is_a?(Array)
+
+      result = {}
+      values.each do |value|
+        return unless value.is_a?(String)
+
+        field = value.match(/\A([A-Za-z-]+):[ \t]*([^\r\n\x00]*)\z/)
+        return unless field
+
+        name = field[1].downcase
+        return unless HEADER_NAMES.include?(name) && !result.key?(name) && !field[2].empty? && !field[2].match?(/[\x00-\x08\x0a-\x1f\x7f]/)
+
+        result[name] = field[2]
+      end
+      result
+    end
+  end
+
+  # Prepended only to Cask::Download by the reversible installation block.
+  module CaskRequest
+    def downloader
+      unless instance_variable_defined?(:@brew_curl_ghd_public_request)
+        declared = cask.url
+        specs = declared&.specs || {}
+        safe_specs = specs.keys.all? { |key| %i[user_agent headers header].include?(key) }
+        headers = [*specs[:headers], *specs[:header]]
+        public_headers = PublicRequest.headers(headers)
+        @brew_curl_ghd_public_request = if checksum && declared && PublicRequest.url?(declared.to_s) && safe_specs && public_headers
+          { "url" => declared.to_s.dup.freeze, "headers" => public_headers.freeze }.freeze
+        end
+      end
+      strategy = super
+      if strategy.instance_of?(::CurlDownloadStrategy) && @brew_curl_ghd_public_request
+        strategy.extend(CaskStrategy) unless strategy.is_a?(CaskStrategy)
+        strategy.brew_curl_ghd_request = @brew_curl_ghd_public_request
+      end
+      strategy
+    end
+  end
+
+  module CaskStrategy
+    attr_writer :brew_curl_ghd_request
+
+    private
+
+    def _fetch(url:, resolved_url:, timeout:)
+      previous = @brew_curl_ghd_body_request
+      @brew_curl_ghd_body_request = nil
+      if @brew_curl_ghd_request && url == @brew_curl_ghd_request.fetch("url")
+        @brew_curl_ghd_body_request = @brew_curl_ghd_request.merge(
+          "version" => 1, "resolved_url" => resolved_url, "output" => File.absolute_path(temporary_path.to_s),
+          "size" => @file_size, "mtime" => @last_modified&.httpdate,
+        )
+      end
+      super
+    ensure
+      @brew_curl_ghd_body_request = previous
+    end
+
+    def system_command(executable, args: [], env: {}, **options)
+      request = @brew_curl_ghd_body_request
+      # Do not mark probes, retries with resume state, custom executables, or
+      # commands carrying stdin. All state is local to this strategy instance.
+      if request && options.fetch(:input, "").to_s.empty? &&
+         executable.to_s == curl_executable.to_s &&
+         File.identical?(Utils::Curl.curl_path, File.join(__dir__, "curl-ghd"))
+        strings = args.map(&:to_s)
+        output = strings.index("--output")
+        if output && strings.count("--output") == 1 && strings[output + 1] &&
+           File.absolute_path(strings[output + 1]) == request.fetch("output") &&
+           strings.last == request.fetch("resolved_url") && strings.include?("--location") &&
+           (strings & %w[--head -I --continue-at -C --data --request]).empty? &&
+           !File.exist?(request.fetch("output")) && !File.symlink?(request.fetch("output"))
+          begin
+            physical = File.join(File.realpath(File.dirname(request.fetch("output"))), File.basename(request.fetch("output")))
+            env = env.merge("#{PREFIX}CASK_REQUEST" => JSON.generate(request.merge("output" => physical)))
+          rescue SystemCallError, IOError
+            # Parent lookup failed before add; leave this command unmarked.
+          end
+        end
+      end
+      super(executable, args: args, env: env, **options)
+    end
+  end
+
+  BRIDGE_SIGNATURES = {
+    "080326f3e917c91918c03471d187102a6eb51a1debefb6e912d14217117d3469" =>
+      "06051f001f6e7303861fa0162ecc54c545f4af3e60298690cfd2bd69233bd254",
+    "be10b7dffab180298e4bab2d05a1ae28361e3e2e3e4fb9503776970f589d3e17" =>
+      "7a784c8477cbd0f0d37a0915536d4910523fbbf5f33850d80f7aa3a9c39377a8",
+  }.freeze
+  BRIDGE_DEPENDENCIES = {
+    "downloadable.rb" => "b9d03395ecae8ce31244f30ce9e4b16d8c2a4e225264ed248ada8a1e35871480",
+    "utils/curl.rb" => "16324848f2a30c5a10e50d0cfb8b7d9d7e8e6db37f084bd8843338f6e8c55795",
+  }.freeze
   PREFIX = "HOMEBREW_BREW_CURL_GHD_"
   FUNCTION = /^setup_curl\(\)\n\{\n.*?^\}\n/m
   FUNCTION_SHA256 = "4811d0784bb75dc5162cd57fb2f2e3462b3b5ff8085c342a8accb7358132682d"
@@ -73,10 +194,15 @@ class BrewCurlGhd
 
     @repository = File.realpath(capture_brew("--repository"))
     @source = File.join(@repository, "Library/Homebrew/utils/curl.sh")
+    @cask_source = File.join(@repository, "Library/Homebrew/cask/download.rb")
     @loader = File.binread(File.join(__dir__, "curl-loader.sh"))
     @shim = File.join(__dir__, "curl-ghd")
     installed = File.join(capture_brew("--prefix"), "opt/brew-curl-ghd/libexec/curl-ghd")
     @shim = installed if File.identical?(@shim, installed)
+    @bridge = "\n# BEGIN brew-curl-ghd cask request v1\n" \
+              "require #{File.join(File.dirname(@shim), "homebrew-compat.rb").dump}\n" \
+              "Cask::Download.prepend(BrewCurlGhd::CaskRequest)\n" \
+              "# END brew-curl-ghd cask request v1\n"
     xdg = [ENV["XDG_CONFIG_HOME"], ENV["HOMEBREW_XDG_CONFIG_HOME"]].find { |path| path && !path.empty? }
     @config_dir = File.absolute_path(xdg ? File.join(xdg, "homebrew") : File.join(Dir.home, ".homebrew"))
     @config = File.join(@config_dir, "brew-curl-ghd.conf")
@@ -90,12 +216,16 @@ class BrewCurlGhd
     end
 
     locked do
-      original, patched, state = enable_plan
+      original, patched, state, cask_original, cask_patched = enable_plan
       # Publish the enable state last so partially completed setup uses curl.
       atomic_write(@source, original, patched, syntax_check: true)
       begin
+        atomic_write(@cask_source, cask_original, cask_patched, syntax_check: :ruby) if cask_original
         atomic_write(@config, read_state, state)
       rescue Error, SystemCallError, IOError
+        if cask_original && cask_original != cask_patched && File.binread(@cask_source) == cask_patched
+          atomic_write(@cask_source, cask_patched, cask_original, syntax_check: :ruby)
+        end
         atomic_write(@source, patched, original, syntax_check: true) if original != patched
         raise
       end
@@ -108,6 +238,7 @@ class BrewCurlGhd
       check_repository(read_state)
       source = read_source
       without_loader(source)
+      cask_plan(install: false)
       puts "可以禁用。运行 brew-curl-ghd disable 应用变更。"
       return
     end
@@ -115,11 +246,20 @@ class BrewCurlGhd
     locked do
       state = read_state
       check_repository(state)
+      cask_original, cask_clean = cask_plan(install: false)
+      source = read_source
+      clean = without_loader(source)
       # Remove the opt-in first. Even a locally modified loader stops selecting
       # this shim once the state is gone.
       File.unlink(@config) if state
-      source = read_source
-      atomic_write(@source, source, without_loader(source), syntax_check: true)
+      begin
+        atomic_write(@source, source, clean, syntax_check: true)
+        atomic_write(@cask_source, cask_original, cask_clean, syntax_check: :ruby) if cask_original
+      rescue Error, SystemCallError, IOError
+        atomic_write(@source, clean, source, syntax_check: true) if source != clean
+        atomic_write(@config, nil, state) if state
+        raise
+      end
     end
     puts "已禁用 Ghost 下载适配器。"
   end
@@ -139,6 +279,8 @@ class BrewCurlGhd
     puts "brew-curl-ghd #{VERSION}"
     puts "启用配置 #{active_state?(state) ? '已登记' : '未登记'}"
     puts "Homebrew loader #{patch_status}"
+    cask_original, cask_clean = cask_plan(install: false)
+    puts "Cask 原地址桥 #{cask_original && cask_original != cask_clean ? '已安装' : '未安装'}"
     puts "当前选择 #{selected ? 'Ghost 适配器' : 'Homebrew 原有 curl 选择'}"
     puts "Homebrew curl 优先项 #{force ? '强制 brewed curl' : (custom ? '已有用户 curl 配置' : '默认')}"
     begin
@@ -152,7 +294,7 @@ class BrewCurlGhd
     disk = ghost_disk_config
     puts "Ghost 磁盘配置 下载时验证 SSL 证书（需重启）#{capability(disk, 'shouldVerifySsl')}"
     puts "Ghost 磁盘配置 保留文件修改时间#{capability(disk, 'PreserveLastModified')}"
-    puts "磁盘值仅供核对。经 Ghost 下载的 HTTPS 文件由 curl 验证上游 TLS。"
+    puts "磁盘值不能证明运行中配置。公开 cask 原地址由 Ghost 处理 TLS/跳转；中继由 curl 验证上游 TLS。"
   end
 
   def test
@@ -308,6 +450,34 @@ class BrewCurlGhd
       Digest::SHA256.hexdigest(function) == FUNCTION_SHA256
   end
 
+  def cask_plan(install:)
+    # Minimal Homebrew fixtures or installations without cask keep the loader
+    # alone. An existing but unknown cask/strategy is never patched.
+    return [nil, nil] unless File.exist?(@cask_source) || File.symlink?(@cask_source)
+    raise Error, "Cask 下载源文件类型异常。请检查 Homebrew 检出。" if File.symlink?(@cask_source) || !File.file?(@cask_source)
+
+    original = File.binread(@cask_source)
+    clean = original
+    if original.include?("# BEGIN brew-curl-ghd cask request") || original.include?("# END brew-curl-ghd cask request")
+      unless original.scan("# BEGIN brew-curl-ghd cask request").size == 1 &&
+             original.scan("# END brew-curl-ghd cask request").size == 1 && original.end_with?(@bridge)
+        raise Error, "Cask 原地址桥已被改动。请检查 cask/download.rb 中的 brew-curl-ghd 标记。"
+      end
+      clean = original.delete_suffix(@bridge)
+    end
+    return [original, clean] unless install
+
+    strategy_sha = BRIDGE_SIGNATURES[Digest::SHA256.hexdigest(clean)]
+    dependencies = BRIDGE_DEPENDENCIES.merge("download_strategy/curl_download_strategy.rb" => strategy_sha)
+    compatible = strategy_sha && dependencies.all? do |relative, sha|
+      path = File.join(@repository, "Library/Homebrew", relative)
+      !File.symlink?(path) && File.file?(path) && Digest::SHA256.file(path).hexdigest == sha
+    end
+    raise Error, "当前 Homebrew 的 cask 下载结构未经验证。请使用兼容的 Homebrew 检出。" unless compatible
+
+    [original, clean + @bridge]
+  end
+
   def enable_plan
     state = read_state
     check_repository(state)
@@ -324,7 +494,8 @@ class BrewCurlGhd
     paths = [@repository, @shim, cli]
     raise Error, "安装或配置路径包含无法使用的控制字符。请选择普通路径。" if paths.any? { |path| path.match?(/[[:cntrl:]]/) }
 
-    [original, clean.sub(ANCHOR, @loader + ANCHOR), paths.join("\n") + "\n"]
+    cask_original, cask_patched = cask_plan(install: true)
+    [original, clean.sub(ANCHOR, @loader + ANCHOR), paths.join("\n") + "\n", cask_original, cask_patched]
   end
 
   def locked
@@ -348,9 +519,14 @@ class BrewCurlGhd
       temporary.chmod(mode)
       temporary.flush
       temporary.fsync
-      if syntax_check && !system("/bin/bash", "-n", temporary.path, out: File::NULL, err: File::NULL)
-        raise Error, "curl.sh 语法检查失败。请查看 Homebrew 源文件后重试。"
+      checked = if syntax_check == :ruby
+        system(BREW_RUBY_ENV, @brew, "ruby", "--", "-c", temporary.path, out: File::NULL, err: File::NULL)
+      elsif syntax_check
+        system("/bin/bash", "-n", temporary.path, out: File::NULL, err: File::NULL)
+      else
+        true
       end
+      raise Error, "Homebrew 接入文件语法检查失败。请查看源文件后重试。" unless checked
       if File.symlink?(path) || (File.exist?(path) ? File.binread(path) : nil) != original
         raise Error, "文件在操作期间已变更。等待 Homebrew 更新结束后重试。"
       end

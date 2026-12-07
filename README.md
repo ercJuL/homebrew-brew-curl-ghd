@@ -37,20 +37,51 @@ Ghost 4.6.4/4.6.5 的 CLI 自身在连接失败时可能启动应用。预检与
 
 ## 工作原理
 
-`enable` 只在 Homebrew 自己的 `Library/Homebrew/utils/curl.sh` 里插入一小段带标记的
-`setup_curl` loader，位置在 `select_tool curl` 之后、`HOMEBREW_CURL="${HOMEBREW_SELECTED_TOOL:-/usr/bin/false}"`
-之前。它会先校验这段函数的内容摘要，只对已审核的结构生效；来源或结构不符就拒绝并保持原样。
-`disable` 只删除这段带标记的 loader，`git -C "$(brew --repository)" diff --exit-code -- Library/Homebrew/utils/curl.sh`
-可复核恢复结果。
+`enable` 在 Homebrew 的 `Library/Homebrew/utils/curl.sh` 安装带标记的 curl loader，
+并在 `Library/Homebrew/cask/download.rb` 末尾安装请求级薄桥。启用前核对 curl 选择函数及
+cask/下载策略、Downloadable、curl 工具的已审核摘要；未知结构拒绝修改。已验证 Homebrew
+7.0.19 和包含相同下载调用点的另一组后续源码摘要。`enable --dry-run` 只检查，重复启用可从
+原有仅 loader 的安装升级；安装失败会回滚。`disable` 同时移除两处接入，恢复原始字节；
+标记被改动时报告错误并保留文件。可复核：
 
-每次下载时，适配器按调用进程的真实工作目录解析 `-o/--output`，把绝对父目录与原文件名
-交给 `ghd add <中继地址> --folder <绝对父目录> --name <原文件名>`。带空格的路径和
-Homebrew 选择的 `.incomplete` 后缀都会保留。读取本次任务 ID 后，只等待这个 ID；
-Ghost 直接写入该路径，完成文件不会经过复制、移动或硬链交付。
+```sh
+git -C "$(brew --repository)" diff -- Library/Homebrew/utils/curl.sh Library/Homebrew/cask/download.rb
+```
 
-中继仅监听 `127.0.0.1`，地址使用随机路径，任务结束后失效。上游 TLS、代理、认证、
-重定向及 `--proto-redir` 限制都由 Homebrew 选中的原生 curl 执行，Ghost 只接触回环 URL，
-不接触上游 URL、签名、认证头或 Cookie。适配器按请求状态选择两种传输方式：
+具有 SHA-256 校验的公开 HTTPS cask 使用 Ghost 原地址直连。薄桥从 `cask.url` 保存声明原串，
+只扩展该 cask 的标准 `CurlDownloadStrategy` 实例；即使 Homebrew 元数据探测先解析出不同 CDN，
+正文命令仍将声明原串传给 `ghd add <原地址> --folder <绝对父目录> --name <原文件名>`。
+Ghost 自己请求源站并跟随跳转；不依赖域名、软件名或文件名反推地址。
+
+适配器按调用进程的真实工作目录解析 `-o/--output`，保留空格及 `.incomplete` 后缀。读取本次
+任务 ID 后只等待这个 ID；Ghost 直接写入该路径，完成文件不会经过复制、移动或硬链交付。
+桥接信息只通过匹配实际 URL、输出路径的正文命令的子进程环境传递，不修改 Homebrew 全局
+环境，不影响 formula、HEAD、自定义策略或续传，也不会把内部标记传给原生 curl。
+
+直连目前接受 `Accept`、`Accept-Language`、`User-Agent` 的单值头，包括 Homebrew 默认头。
+声明 specs 在 Homebrew 因跳转删除头部之前判定；字典无法等价的重复头、认证头、Cookie、
+Cookie jar、stdin 头等保留下面的中继模式。普通查询只接受明确公开的 `download=1/true`、
+`raw=1/true`（不重复）；允许短的普通页面锚如 `#section`，声明原串的 query/fragment 原样进入
+Ghost argv。用户信息、签名/认证及未知查询参数、含凭据关键字或复杂内容的片段继续中继，
+不会仅因缺少 `sig` 就认定公开。
+
+Ghost CLI 用重复 `--header 'NAME: VALUE'` 合并 GUI 的 `Network.HeadersPresets`，
+`CurrentHeadersPreset` 选择其中一项；预设可为 JSON 字符串。直连仅检查实际系统账号目录的
+Ghost 配置，避免隔离 `HOME` 与真实 GUI 不一致；不修改设置，不报告内容。
+`HOMEBREW_BREW_CURL_GHD_USER_CONFIG` 只用于 `status` 诊断，不能改变真实下载的预设判定。
+直连只接受公开头及有限浏览器字段：Accept-Encoding、Connection、Cache-Control、Pragma、
+DNT、Priority、Upgrade-Insecure-Requests、Sec-Fetch-Dest/Mode/Site/User 和 Sec-CH-UA/Mobile/Platform。
+每个预设键均以确切原大小写逐任务覆盖：明确公开头使用本次请求值，Accept 缺省 `*/*`，
+Accept-Encoding 使用 `identity`，其他无用字段清空。仅对未声明 Cookie 的公开请求允许将预设
+Cookie 逐任务覆盖为空；不将其真实值传给 Ghost CLI 或日志。Authorization、Proxy-Authorization、
+未知字段、大小写重复/JSON 重复键、无法解析的预设保留中继。重定向沿用这份任务头，不重新合并预设。
+显式设置 `HOMEBREW_NO_INSECURE_REDIRECT` 或要求 `--proto-redir` 时也保留中继，因为 Ghost
+没有等价的每任务 HTTPS 跳转限制。直连失败返回非零，避免 Homebrew 按 curl HTTP/2 错误码
+自动重试；`ghd add` 开始后不改用中继或 curl 重下。
+
+其余可接管文件使用中继：它仅监听 `127.0.0.1`，地址使用随机路径，任务结束后失效。
+上游 TLS、代理、认证、重定向及 `--proto-redir` 限制由 Homebrew 选中的原生 curl 执行；
+Ghost 只接触回环 URL，不接触上游签名、认证头或 Cookie。中继按请求状态选择两种方式：
 
 - **Range 中继**：普通文件、可重复的签名 URL、直接传入的普通/重复头，以及 Homebrew
   默认的 `--cookie /dev/null` 使用此模式。先用一字节 Range 确认大小和版本，再把 Ghost
@@ -77,8 +108,10 @@ Ghost 动态拆分时可以消费原响应的前缀后主动断开，再从新�
 
 | 请求 | 行为 |
 |---|---|
-| HTTP(S) 单文件下载（`--location --output`），含签名 query、URL 用户信息或片段 | Ghost 直接写入，使用上游 Range |
-| 普通/重复的 `--header/-H`，以及 `--cookie /dev/null` | 上游 Range，认证头只交给 curl |
+| 有 SHA-256 的公开 HTTPS cask，标准策略，公开单值头 | Ghost 任务显示声明原 URL，Ghost 自己处理跳转并直接写目标 |
+| 公开 query `download=1/true`、`raw=1/true` 与短普通锚点 | 原串保留；无需依赖 GitHub/Godot |
+| 其他 HTTP(S) 单文件（`--location --output`），含签名、URL 用户信息、敏感/未知 query 或复杂片段 | Ghost 写目标，上游 Range 中继 |
+| 普通/重复的 `--header/-H`，以及 `--cookie /dev/null`，不满足直连条件时 | 上游 Range，认证头只交给 curl |
 | `--header @文件`、多行 `@-`、显式 Cookie 值/文件、Cookie jar | 单源 curl 串流，Ghost 写入目标 |
 | `https://ghcr.io/v2/homebrew/core/<公式路径>/blobs/sha256:<64hex>` | Ghost 下载，并核对 blob SHA-256 |
 | 续传、请求体、头部探测、多 URL、未知选项 | 开始上游传输前按原参数和未读取的 stdin 回退 curl |
@@ -98,7 +131,13 @@ Ghost 动态拆分时可以消费原响应的前缀后主动断开，再从新�
 - Homebrew 7.0.19 与 Ghost Downloader 4.6.4 的既有安装接入已在独立 `HOME`、配置、缓存和 Homebrew 检出的 macOS 上实测。当前直接输出和敏感请求的覆盖范围以本地回归为准，真实 Ghost 与 cask 下载需单独验收。
 - Ghost Downloader 4.6.5 的 `app/cli.py` 和 `tests/test_cli.py` 与 4.6.4 使用相同的 Git blob，因此允许启用。4.6.5 尚无实机验证。
 - Ghost 的「下载时验证 SSL 证书」设置需要重启应用才生效。`status` 只读报告它和下载组「保留文件修改时间」的磁盘布尔值。便携安装可用 `HOMEBREW_BREW_CURL_GHD_USER_CONFIG` 指定 `UserConfig.json`。磁盘值无法证明运行中的实例配置。
-- 下载中继由原生 curl 验证上游 TLS，并在 `--remote-time` 时应用上游 `Last-Modified`。上游无此响应头时，交付文件使用本地写入时间。
+- Ghost 原地址直连使用运行中 GUI 的 TLS 设置，4.6.4 源码的证书验证默认值为 `false`；
+  `status` 读到的磁盘布尔值不能证明运行中实例行为。适配器不会调整 GUI，也不会以 curl
+  重新验证或重新下载直连正文。Ghost 的跳转策略为 `Policy.limited(10)`，与 curl 的证书
+  验证、协议限制和默认跳转上限存在差异；公开请求选择直连即接受这套现有设置。
+- 中继仍由原生 curl 验证上游 TLS，并在 `--remote-time` 时应用上游 `Last-Modified`。
+  直连使用 Homebrew 已解析的修改时间（若有），否则保留 Ghost 文件时间；最终 Homebrew
+  SHA-256 检查继续生效，校验失败照常报错。
 - 中继方案要求 Ghost 直连本地回环地址。如果系统或代理把所有 HTTP 流量强制导走，
   创建任务前可回退 curl；开始传输后返回非零。
 
