@@ -48,31 +48,36 @@ Ghost 4.6.4/4.6.5 的 CLI 自身在连接失败时可能启动应用。预检与
 Homebrew 选择的 `.incomplete` 后缀都会保留。读取本次任务 ID 后，只等待这个 ID；
 Ghost 直接写入该路径，完成文件不会经过复制、移动或硬链交付。
 
-中继仅监听 `127.0.0.1`，地址使用随机路径，任务结束后失效。上游始终由同一个原生 curl
-进程处理，Ghost 的探测、分段或重试只读取该响应的本地重放缓冲，不会额外发起上游 GET：
+中继仅监听 `127.0.0.1`，地址使用随机路径，任务结束后失效。上游 TLS、代理、认证、
+重定向及 `--proto-redir` 限制都由 Homebrew 选中的原生 curl 执行，Ghost 只接触回环 URL，
+不接触上游 URL、签名、认证头或 Cookie。适配器按请求状态选择两种传输方式：
 
-- TLS、代理、认证、重定向和 `--proto-redir` 限制由 Homebrew 选中的 curl 执行；
-- URL 的签名查询、用户信息和片段，以及自定义头、重复头、Cookie 输入和输出 jar 都留在 curl；
-- `--header @文件` 和 `--header @-` 由 curl 自己读取，支持多行头，保持重复头的顺序及跨来源凭据范围；
-- Ghost 只看到本地回环 URL，不接触上游 URL、认证头或 Cookie。
+- **Range 中继**：普通文件、可重复的签名 URL、直接传入的普通/重复头，以及 Homebrew
+  默认的 `--cookie /dev/null` 使用此模式。先用一字节 Range 确认大小和版本，再把 Ghost
+  的每个 Range 经 curl 实时传给上游，验证 206、Content-Range、总长、ETag 和修改时间。
+  分段不经过包体临时文件，同一个 Ghost 任务可以重试失败的区间。
+- **单源串流**：显式 Cookie 值/文件、Cookie jar、`--header @文件`、多行 `--header @-`
+  和调用方指定的 Range/条件头使用同一个 curl 会话。先读取最终响应头，通过有界 pipe
+  保持背压；Ghost 的元数据探测只读头，随后唯一的正文 GET 直接把流写入目标。已知长度
+  使用 Content-Length，未知长度使用 HTTP chunked，不会预先接收整包或创建包体缓存。
 
-正文到达后写入私有、立即取消目录链接的临时缓冲，并同时提供给 Ghost。该缓冲允许本地
-分段读取，所需临时磁盘空间最多约为正文大小；它不会作为最终文件发布。没有 Content-Length
-的响应需先接收完整正文，才能向 Ghost 提供准确长度。上游只使用一次原生 curl 传输，
-因此不会对源站并发分段，也不会因为 Ghost 重试而重复更新 Cookie jar。
+上游不支持 Range 时复用返回的完整响应，或在人工探测被拒绝时用一次正常 GET 转入
+单源串流；缺少稳定验证器时也使用单源串流。Cookie/jar 和 stdin 只由该 curl 会话读取
+和维护，跨来源凭据仍按原生 curl 的规则处理。任何模式都不保存额外一份包体。
 
-同一目标使用独占声明协调并发适配器。`add` 自动改名、`wait` 失败、内容不完整或校验不符
-都会返回非零；不会在任务创建后重新调用 curl 下载。成功的同一任务 `wait`、完整响应与
-目标文件验证共同决定成功，再应用 `--remote-time`。失败的部分文件由 Ghost 保留，适配器
-不删除输出、旁文件或其他任务。Homebrew 原有的文件校验仍然生效。
+同一目标使用独占声明协调并发适配器。`add` 自动改名、`wait` 失败、传输未完整覆盖目标
+或输出大小不符都会返回非零，不会在创建任务后改用 curl 重下。普通成功路径根据同一
+任务的 `wait`、已完成响应区间、同 inode、大小和修改时间验收，不再全文件重读；GHCR
+摘要 URL 仍做必要的完整 SHA-256 校验。失败的部分文件由 Ghost 保留，适配器不删除输出、
+旁文件或其他任务。Homebrew 自身的文件校验继续生效。
 
 ### 实际覆盖范围
 
 | 请求 | 行为 |
 |---|---|
-| HTTP(S) 单文件下载（`--location --output`），含签名 query、URL 用户信息或片段 | Ghost 直接写入输出 |
-| 普通或重复的 `--header/-H`，包括 `@文件`、多行 `@-` | Ghost 下载，上游由 curl 读取头部 |
-| `--cookie/-b` 的值或输入文件、`--cookie-jar/-c` 的输出文件 | Ghost 下载，同一个 curl 维护 Cookie 状态 |
+| HTTP(S) 单文件下载（`--location --output`），含签名 query、URL 用户信息或片段 | Ghost 直接写入，使用上游 Range |
+| 普通/重复的 `--header/-H`，以及 `--cookie /dev/null` | 上游 Range，认证头只交给 curl |
+| `--header @文件`、多行 `@-`、显式 Cookie 值/文件、Cookie jar | 单源 curl 串流，Ghost 写入目标 |
 | `https://ghcr.io/v2/homebrew/core/<公式路径>/blobs/sha256:<64hex>` | Ghost 下载，并核对 blob SHA-256 |
 | 续传、请求体、头部探测、多 URL、未知选项 | 开始上游传输前按原参数和未读取的 stdin 回退 curl |
 | 可接管请求的输出或 `.ghd` 旁文件已存在、同一目标正在使用 | 返回非零，保留已有文件 |
@@ -105,7 +110,7 @@ Ghost 直接写入该路径，完成文件不会经过复制、移动或硬链�
   升级后重新运行 `brew-curl-ghd enable` 即可，`disable` 时也不会删除别人的改动
   （遇到被改动的标记会报告并保留原文件）。
 - 卸载前运行 `brew-curl-ghd disable`，以清除启用配置和 loader。
-- 排查分流时可以设置 `HOMEBREW_BREW_CURL_GHD_LOG` 为自己有权写入的日志绝对路径。`backend=ghd outcome=published` 表示 Ghost 已交付完整文件。日志仅记录分流、阶段和原因。
+- 排查分流时可以设置 `HOMEBREW_BREW_CURL_GHD_LOG` 为自己有权写入的日志绝对路径。`backend=ghd outcome=published` 表示 Ghost 已交付完整文件。`relay=upstream-range` 表示中继已收到并验证上游 206 和对应范围。日志只记录分类、阶段和原因。
 
 ## 许可与来源
 

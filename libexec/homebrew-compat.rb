@@ -162,6 +162,7 @@ class BrewCurlGhd
     server = TCPServer.new("127.0.0.1", 0)
     port = server.local_address.ip_port
     @fixture_gets = 0
+    @fixture_ranges = 0
     worker = Thread.new { serve_fixture(server) }
     Dir.mktmpdir("brew-curl-ghd-test-") do |dir|
       log = File.join(dir, "backend.log")
@@ -182,11 +183,13 @@ class BrewCurlGhd
         abort unless path.mtime.to_i == ENV.fetch("#{PREFIX}TEST_MTIME").to_i
       RUBY
       passed = system(env, @brew, "ruby", "-e", code, in: File::NULL, out: File::NULL, err: File::NULL)
-      unless passed && @fixture_gets == 1 && File.file?(log) && File.readlines(log).include?("curl-ghd: backend=ghd outcome=published\n")
+      lines = File.file?(log) ? File.readlines(log) : []
+      unless passed && @fixture_ranges >= 2 && @fixture_gets == @fixture_ranges &&
+             lines.include?("curl-ghd: backend=ghd outcome=published\n") && lines.include?("curl-ghd: relay=upstream-range\n")
         reasons = File.file?(log) ? File.read(log).scan(/reason=([a-z-]+)/).flatten.uniq : []
         raise Error, "自检未通过。检查 Ghost 是否可用、回环 HTTP 是否直连及 status。#{reasons.empty? ? '' : " 分流结果 #{reasons.join(', ')}。"}"
       end
-      puts "自检通过。Homebrew Resource 使用 Ghost，单次上游请求，SHA-256 #{env.fetch("#{PREFIX}TEST_SHA")}，文件修改时间一致。"
+      puts "自检通过。Homebrew Resource 使用 Ghost，上游 Range 响应已验证，SHA-256 #{env.fetch("#{PREFIX}TEST_SHA")}，文件修改时间一致。"
     end
   ensure
     if worker
@@ -361,12 +364,30 @@ class BrewCurlGhd
       begin
         method = socket.gets.to_s.split.first
         @fixture_gets += 1 if method == "GET"
+        range = nil
         while (line = socket.gets) && !line.strip.empty?
-          # Consume curl and Ghost's request headers before replying.
+          range = line[/\ARange:\s*bytes=([0-9]+-[0-9]*)\s*\r?\n\z/i, 1] || range
         end
-        socket.write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n" \
-                     "Content-Length: #{FIXTURE.bytesize}\r\nLast-Modified: #{FIXTURE_TIME}\r\n\r\n")
-        socket.write(FIXTURE) if method == "GET"
+        body = FIXTURE
+        fields = ["Content-Type: application/octet-stream", "Last-Modified: #{FIXTURE_TIME}",
+                  "ETag: \"#{Digest::SHA256.hexdigest(FIXTURE)}\"", "Accept-Ranges: bytes"]
+        status = "200 OK"
+        if range
+          first, last = range.split("-", 2)
+          first = first.to_i
+          last = last.empty? ? FIXTURE.bytesize - 1 : [last.to_i, FIXTURE.bytesize - 1].min
+          if first > last
+            socket.write("HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\nContent-Range: bytes */#{FIXTURE.bytesize}\r\nContent-Length: 0\r\n\r\n")
+            next
+          end
+          body = FIXTURE.byteslice(first..last)
+          fields << "Content-Range: bytes #{first}-#{last}/#{FIXTURE.bytesize}"
+          status = "206 Partial Content"
+          @fixture_ranges += 1 if method == "GET"
+        end
+        fields << "Content-Length: #{body.bytesize}"
+        socket.write("HTTP/1.1 #{status}\r\nConnection: close\r\n#{fields.join("\r\n")}\r\n\r\n")
+        socket.write(body) if method == "GET"
       rescue SystemCallError, IOError
         # The caller can disconnect when a transfer has failed.
       ensure
