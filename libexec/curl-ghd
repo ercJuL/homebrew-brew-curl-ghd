@@ -10,6 +10,7 @@ require "time"
 require "timeout"
 require "tmpdir"
 require "uri"
+require_relative "ghost-instance"
 
 # Homebrew selects this program instead of curl. Plain file downloads are
 # fetched by Ghost Downloader from a single-use loopback relay. Every request
@@ -49,7 +50,7 @@ class CurlGhd
       download
       record("backend=ghd outcome=published")
       return 0
-    rescue Fallback => e
+    rescue Fallback, GhostInstance::Unavailable => e
       record("backend=curl reason=#{e.message}")
     rescue SystemCallError, IOError, ArgumentError
       record("backend=curl reason=local-io")
@@ -132,6 +133,8 @@ class CurlGhd
     @output = File.absolute_path(@output)
     raise Fallback, "existing-output" if File.exist?(@output) || File.symlink?(@output)
     raise Fallback, "missing-ghd" unless @ghd && @ghd.start_with?("/") && File.file?(@ghd) && File.executable?(@ghd)
+    @ghost_instance = GhostInstance.new
+    @ghost_instance.environment
     anonymous_blob(uri)
   rescue URI::Error
     raise Fallback, "url"
@@ -204,7 +207,7 @@ class CurlGhd
     Dir.mktmpdir(".brew-curl-ghd-", File.dirname(@output)) do |dir|
       begin
         relay.start
-        reply, status = Open3.capture2(@ghd, "add", relay.url, "--folder", dir, "--name", @name,
+        reply, status = Open3.capture2(@ghost_instance.environment, @ghd, "add", relay.url, "--folder", dir, "--name", @name,
                                         stdin_data: "", err: File::NULL)
         raise Fallback, "ghd-add" unless status.success?
         wait_for_task(task_id(reply), relay)
@@ -231,7 +234,7 @@ class CurlGhd
   end
 
   def wait_for_task(id, relay)
-    pid = Process.spawn(@ghd, "wait", id, in: File::NULL, out: File::NULL, err: File::NULL)
+    pid = Process.spawn(@ghost_instance.environment, @ghd, "wait", id, in: File::NULL, out: File::NULL, err: File::NULL)
     loop do
       finished = Process.waitpid2(pid, Process::WNOHANG)
       if finished

@@ -8,6 +8,7 @@ require "socket"
 require "tempfile"
 require "time"
 require "tmpdir"
+require_relative "ghost-instance"
 
 class BrewCurlGhd
   class Error < StandardError; end
@@ -57,6 +58,9 @@ class BrewCurlGhd
     0
   rescue Error => e
     warn "brew-curl-ghd: #{e.message}"
+    1
+  rescue GhostInstance::Unavailable
+    warn "brew-curl-ghd: 未确认现有 Ghost 实例。请手动启动同一用户的 Ghost，再重试；本工具不会自动启动应用。"
     1
   rescue SystemCallError, IOError, ArgumentError
     warn "brew-curl-ghd: 本地文件或命令无法访问。检查 Homebrew 仓库、配置目录和当前用户的权限。"
@@ -137,8 +141,14 @@ class BrewCurlGhd
     puts "Homebrew loader #{patch_status}"
     puts "当前选择 #{selected ? 'Ghost 适配器' : 'Homebrew 原有 curl 选择'}"
     puts "Homebrew curl 优先项 #{force ? '强制 brewed curl' : (custom ? '已有用户 curl 配置' : '默认')}"
-    version = ghost_version(cli)
-    puts "ghd #{GHD_VERSIONS.include?(version) ? version : '缺失或版本未验证'}"
+    begin
+      ghost_instance.environment
+      version = ghost_version(cli)
+      puts "ghd #{GHD_VERSIONS.include?(version) ? version : '缺失或版本未验证'}"
+      puts "Ghost 实例 已确认本用户系统临时目录中的现有 socket；仅连接现有应用。"
+    rescue GhostInstance::Unavailable
+      puts "Ghost 实例 未确认或不可达；不执行 ghd、不启动应用，下载回退 curl。"
+    end
     disk = ghost_disk_config
     puts "Ghost 磁盘配置 下载时验证 SSL 证书（需重启）#{capability(disk, 'shouldVerifySsl')}"
     puts "Ghost 磁盘配置 保留文件修改时间#{capability(disk, 'PreserveLastModified')}"
@@ -146,6 +156,7 @@ class BrewCurlGhd
   end
 
   def test
+    ghost_instance.environment
     raise Error, "Homebrew 当前未选择 Ghost 适配器。运行 status 检查并用 enable 修复。" unless selection.first
 
     server = TCPServer.new("127.0.0.1", 0)
@@ -207,10 +218,14 @@ class BrewCurlGhd
     end
   end
 
+  def ghost_instance
+    @ghost_instance ||= GhostInstance.new
+  end
+
   def ghost_version(cli)
     return unless cli
 
-    output, result = Open3.capture2(cli, "--version", stdin_data: "", err: File::NULL)
+    output, result = Open3.capture2(ghost_instance.environment, cli, "--version", stdin_data: "", err: File::NULL)
     output[/\Aghd \(Ghost Downloader\) ([0-9.]+)\s*\z/, 1] if result.success?
   end
 

@@ -19,6 +19,22 @@ brew-curl-ghd disable     # 恢复 Homebrew 原本的 curl
 Ghost Downloader 需要单独安装（例如 `brew install --cask ghost-downloader`），
 并在应用内安装命令行工具，使 `ghd` 出现在 `PATH` 中。
 
+在 macOS 上，先手动启动一个当前用户的 Ghost 实例。本适配器只连接现有应用：
+每次运行 `ghd --version`、`ghd add` 或 `ghd wait` 之前，都会检查
+`/usr/bin/getconf DARWIN_USER_TEMP_DIR` 返回的系统用户临时目录里的
+`GhostDownloader-<uid>` 是否为当前用户拥有、可连接的 Unix socket。预检仅建立短连接并关闭，不发送任务请求。
+仅给 `ghd` 子进程固定该系统目录的 `TMPDIR`；调用者的 `HOME`、`TMPDIR`、curl 与下载暂存目录保持原样。
+因此，从不同临时目录启动命令时也会查找同一个现有端点。
+
+未确认现有实例时，`status` 报告不可达，不执行原生 `ghd`；`enable` 和 `test` 返回非零，下载按原参数和标准输入回退 curl。
+预检会记住端点身份，并在每次 CLI 调用前复核；检测到端点替换或移除时停止调用。
+该守卫目前只支持 macOS，其他平台直接保留 curl 下载。
+
+Ghost 4.6.4/4.6.5 的 CLI 自身在连接失败时可能启动应用。预检与子进程连接不是原子操作，
+所以已有实例恰在这两步之间退出时仍存在竞态，不能保证 CLI 绝不另启实例。
+适配器不会自行执行 `open`、发送 GUI 启动命令、修改 Ghost 设置或停止现有任务。
+对严格限制单实例的环境，应保持现有应用运行，并在升级或重启 Ghost 期间暂停适配器下载。
+
 ## 工作原理
 
 `enable` 只在 Homebrew 自己的 `Library/Homebrew/utils/curl.sh` 里插入一小段带标记的
