@@ -3,7 +3,7 @@ class BrewCurlGhd < Formula
   homepage "https://github.com/ercJuL/homebrew-brew-curl-ghd"
   url "https://github.com/ercJuL/homebrew-brew-curl-ghd.git",
       tag:      "v0.1.0",
-      revision: "55543131dda6690bd64efc7c480d6656c8042128"
+      revision: "63b62f3a8d694b4bfc8c14d865751eda92a88fec"
   version "0.1.0"
   license "MIT"
 
@@ -11,7 +11,7 @@ class BrewCurlGhd < Formula
 
   def install
     bin.install "bin/brew-curl-ghd"
-    libexec.install "libexec/curl-ghd", "libexec/curl-loader.sh", "libexec/homebrew-compat.rb"
+    libexec.install "libexec/curl-ghd", "libexec/curl-loader.sh", "libexec/homebrew-compat.rb", "libexec/ghost-instance.rb"
     prefix.install "LICENSE", "LICENSE.Homebrew"
   end
 
