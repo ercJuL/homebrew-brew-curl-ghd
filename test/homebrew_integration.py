@@ -4,9 +4,10 @@
 Run with an existing Ghost Downloader GUI and ghd on PATH. The witness checks
 that the same GUI serves every command. Runs use Homebrew's default sandbox.
 Use --offline for the simulated tests, or --keep to retain the full run logs.
---candidate overlays the work-tree adapter on the 0.1.0 install and then runs
-`brew fetch --cask godot`; --brew-prefix reuses an existing isolated Homebrew
-instead of cloning the host. Command logs redact signed URLs and credentials.
+--candidate overlays the work-tree adapter on the committed Formula's stable
+install, then runs `brew fetch --cask godot`. --brew-prefix reuses an existing
+isolated Homebrew instead of cloning the host.
+Command logs redact signed URLs and credentials.
 BREW_CURL_GHD_TEST_ROOT overrides the checkout's Git directory for scratch data.
 """
 from __future__ import annotations
@@ -288,9 +289,13 @@ class Environment:
         main = self.run(GIT, "-C", ROOT, "rev-parse", "HEAD^{commit}")
         formula = self.run(GIT, "-C", ROOT, "show", f"{main}:Formula/brew-curl-ghd.rb")
         pin = re.search(r'tag:\s+"([^"]+)"\s*,\s*revision:\s+"([0-9a-f]{40})"', formula)
-        if not pin:
-            raise CheckFailed("the frozen Formula has no stable Git tag and revision")
+        stable_version = re.search(r'^  version "([0-9]+\.[0-9]+\.[0-9]+)"$', formula, re.MULTILINE)
+        if not pin or not stable_version:
+            raise CheckFailed("the frozen Formula has no stable version, Git tag or revision")
         tag, revision = pin.groups()
+        version = stable_version[1]
+        self.report.require(f"frozen Formula version {version} matches source tag {tag}",
+                            tag == f"v{version}")
         source = self.run(GIT, "-C", ROOT, "rev-parse", f"refs/tags/{tag}^{{commit}}")
         self.report.require(f"frozen main {main}, {tag} {source} matches the Formula", source == revision)
         self.run(GIT, "clone", "--bare", "--no-hardlinks", "--quiet", ROOT, self.source)
@@ -374,41 +379,37 @@ class Environment:
         self.run("/usr/bin/curl", "-qfsSL", "--max-time", "30", "--output", hello, HELLO_URL)
         self.report.require("pinned official hello Formula matches SHA-256", sha256(hello) == HELLO_FORMULA_SHA256)
         self.commit(core, "Add the pinned official hello formula")
-        return source
+        return source, version
 
-    def install_adapter(self, source):
+    def install_adapter(self, source, version):
         self.brew("tap", TAP, self.source)
         self.brew("trust", "--formula", ADAPTER)
         self.brew("install", ADAPTER)
         self.brew("test", ADAPTER)
         self.report.record("PASS", "brew tap, brew install and brew test for the stable adapter")
-        installed = Path(self.brew("--prefix", ADAPTER))
+        installed = Path(self.brew("--prefix", ADAPTER)).resolve()
+        self.report.require(f"the stable install is version {version} in the isolated Cellar",
+                            installed == self.prefix / "Cellar/brew-curl-ghd" / version)
         for relative in RUNTIME:
             original = subprocess.check_output([GIT, "--git-dir", str(self.source), "show",
                                                 f"{source}:{relative}"], env=self.env)
             self.report.require(f"installed bytes match the source tag: {relative}",
                                 (installed / relative).read_bytes() == original)
+        return installed
 
-
-    def install_candidate(self):
-        formula = (ROOT / "Formula/brew-curl-ghd.rb").read_text()
-        self.report.require("the public Formula still names version 0.1.0",
-                            re.search(r'version "0\.1\.0"', formula) is not None)
-        self.report.require("the public Formula still names the v0.1.0 tag",
-                            re.search(r'tag:\s+"v0\.1\.0"', formula) is not None)
-        installed = Path(self.brew("--prefix", ADAPTER)).resolve()
-        self.report.require("the stable install is version 0.1.0 in the isolated Cellar",
-                            installed == self.prefix / "Cellar/brew-curl-ghd/0.1.0")
+    def install_candidate(self, installed):
         for relative in RUNTIME:
             source = ROOT / relative
             target = installed / relative
             target.parent.mkdir(parents=True, exist_ok=True)
+            # Homebrew can install executables without owner write permission.
+            target.unlink(missing_ok=True)
             shutil.copy2(source, target)
             if relative.startswith(("bin/", "libexec/")):
                 target.chmod(0o755)
             self.report.require(f"candidate work file is deployed: {relative}",
                                 target.read_bytes() == source.read_bytes())
-        self.report.record("PASS", "work-tree candidate overlaid after the 0.1.0 install")
+        self.report.record("PASS", f"work-tree candidate overlaid after the stable install at {installed.name}")
 
     def godot_cask(self):
         saved = self.env.pop("HOMEBREW_NO_INSTALL_FROM_API", None)
@@ -680,10 +681,10 @@ def main():
                     (root / "ghost-witness.json").write_text(json.dumps({"pid": pid, "ghd": ghd}))
                     environment.same_gui("before real integration")
                     try:
-                        source = environment.setup(brew)
-                        environment.install_adapter(source)
+                        source, version = environment.setup(brew)
+                        installed = environment.install_adapter(source, version)
                         if options.candidate:
-                            environment.install_candidate()
+                            environment.install_candidate(installed)
                         if not options.godot_only:
                             assets = environment.prepare_assets()
                             environment.verify_downloads(assets)
