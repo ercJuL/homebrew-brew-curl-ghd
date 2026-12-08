@@ -179,6 +179,7 @@ import http.server, json, re, sys, threading
 
 log_path, port_path = sys.argv[1], sys.argv[2]
 BODY = b"real-http-body-0123456789\n"
+UNKNOWN = b"unknown-length-body\n"
 lock = threading.Lock()
 
 class Origin(http.server.BaseHTTPRequestHandler):
@@ -186,6 +187,10 @@ class Origin(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+    def date_time_string(self, timestamp=None):
+        # Deterministic so a native `curl --dump-header` reference run and the
+        # adapter's relayed chain can be compared byte for byte.
+        return "Wed, 01 Jan 2020 00:00:00 GMT"
 
     def record(self):
         row = {"method": self.command, "path": self.path,
@@ -209,6 +214,29 @@ class Origin(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/redirect":
             self.reply(302, b"", (("Location", "/final.bin"),))
+        elif path == "/headers":
+            # Two-level response like a release asset: the URL basename is not
+            # the name the final response declares.
+            self.reply(302, b"", (("Location", "/headers/artifact.bin"),))
+        elif path == "/headers/artifact.bin":
+            self.reply(200, BODY, (
+                ("Accept-Ranges", "bytes"),
+                ("Content-Disposition",
+                 "attachment; filename=\"artifact-renamed.bin\"; "
+                 "filename*=UTF-8''artifact%20renamed.bin"),
+                # obs-text (RFC 9110): a raw 0xE9 byte in a field value must
+                # survive the relay byte for byte, not become UTF-8.
+                ("X-Obs", "caf\xe9")))
+        elif path == "/stream/unknown.bin":
+            # No Content-Length: the body ends with the connection, so neither
+            # the adapter nor Ghost may announce or check a size.
+            self.send_response(200)
+            self.send_header("ETag", '"real-origin"')
+            self.send_header("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(UNKNOWN)
+            self.close_connection = True
         elif path == "/cookies":
             self.reply(200, BODY, (("Set-Cookie", "jarred=syntheticJarValue; Path=/"),))
         else:
@@ -296,17 +324,50 @@ etag = os.environ.get("TEST_CURL_ETAG", '"0123456789abcdef"')
 mtime = os.environ.get("TEST_CURL_MTIME", "Wed, 01 Jan 2020 00:00:00 GMT")
 
 target = ""
+dump_targets = []
 for index, argument in enumerate(argv[:-1]):
     if argument in ("--output", "-o"):
         target = argv[index + 1]
+    elif argument in ("--dump-header", "-D"):
+        dump_targets.append(argv[index + 1])
+
+
+def write_dump(block):
+    # Native curl writes the response header block to every --dump-header
+    # target. A dump target may be an inherited pipe (/dev/fd/N); macOS resolves
+    # it to the already-open descriptor, so write bytes, never a new file.
+    data = block.encode()
+    for path in dump_targets:
+        if not path or path == "-":
+            continue
+        match = path[len("/dev/fd/"):] if path.startswith("/dev/fd/") else ""
+        if match.isdigit():
+            descriptor = int(match)
+            offset = 0
+            while offset < len(data):
+                offset += os.write(descriptor, data[offset:])
+        else:
+            with open(path, "wb") as handle:
+                handle.write(data)
+
 
 def emit(status, headers, payload):
-    """Write what curl writes: headers only when a body goes to stdout."""
+    """Write what curl writes: with a dump channel, stdout is pure body."""
+    block = "HTTP/1.1 " + status + "\r\n" + "".join(h + "\r\n" for h in headers) + "\r\n"
+    if dump_targets:
+        write_dump(block)
+        if target and target != "-":
+            with open(target, "wb") as handle:
+                handle.write(payload)
+            return
+        sys.stdout.buffer.write(payload)
+        sys.stdout.buffer.flush()
+        return
     if target and target != "-":
         with open(target, "wb") as handle:
             handle.write(payload)
         return
-    sys.stdout.write("HTTP/1.1 " + status + "\r\n" + "".join(h + "\r\n" for h in headers) + "\r\n")
+    sys.stdout.write(block)
     sys.stdout.flush()
     sys.stdout.buffer.write(payload)
     sys.stdout.buffer.flush()
@@ -497,6 +558,10 @@ if command == "add":
         return urllib.request.Request(url, headers=headers)
 
     def probe(byte_range):
+        if mode == "stream":
+            # An unknown-length stream has no metadata to probe: go straight to
+            # the one plain body request Ghost would make.
+            return 200, None, ""
         try:
             response = urllib.request.urlopen(request(byte_range), timeout=30)
         except urllib.error.HTTPError as error:
@@ -565,6 +630,14 @@ if command == "add":
     except (urllib.error.URLError, OSError) as error:
         reply({"error": {"code": "addFailed", "message": str(error)}}, 1)
     actual = name
+    if mode == "swap-header" and os.environ.get("TEST_GHD_SIDE_FILE"):
+        # Replace the side file Homebrew opened with a fresh inode. The adapter
+        # must notice that the path no longer names the file it validated.
+        side = os.environ["TEST_GHD_SIDE_FILE"]
+        os.unlink(side)
+        descriptor = os.open(side, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(descriptor, b"replacement-inode")
+        os.close(descriptor)
     if mode == "keep-both" and os.path.exists(os.path.join(folder, name)):
         stem, extension = os.path.splitext(name)
         actual = f"{stem} (1){extension}"
@@ -651,7 +724,8 @@ reset() {
   unset TEST_GHD_ADD_MODE TEST_GHD_WAIT_MODE TEST_CURL_MODE TEST_CURL_NO_RANGE \
         TEST_CURL_ETAG TEST_CURL_MTIME TEST_GHD_VERSION TEST_GHD_PARTIAL_FOLDER \
         TEST_GHD_PARTIAL_NAME TEST_CURL_EXIT TEST_GHD_INODE \
-        TEST_GHD_DIRECT_BODY TEST_GHD_DIRECT_MTIME HOMEBREW_BREW_CURL_GHD_CASK_REQUEST
+        TEST_GHD_SIDE_FILE TEST_GHD_DIRECT_BODY TEST_GHD_DIRECT_MTIME \
+        HOMEBREW_BREW_CURL_GHD_CASK_REQUEST
   export TEST_GHD_VERSION="4.6.4" TEST_CURL_BODY="0123456789ab" \
          TEST_CURL_ETAG='"0123456789abcdef"' TEST_CURL_MTIME="Wed, 01 Jan 2020 00:00:00 GMT"
 }
@@ -734,6 +808,23 @@ events() { awk '{print $1}' "$TEST_EVENTS" | tr '\n' ' '; }
 curl_events() { grep -c '^curl ' "$TEST_EVENTS" 2>/dev/null || true; }
 backend() { cat "$fixture/log/backend.log" 2>/dev/null || true; }
 reason() { backend | grep -o 'reason=[a-z-]*' | tail -1 | cut -d= -f2; }
+sha256_of() {
+  python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
+
+# header_case <name>: create the side file exactly as Homebrew's
+# Tempfile.create("brew-download-headers") does, then open it in this shell so
+# the test can prove the adapter filled the descriptor the parent already holds.
+header_case() {
+  exec 9>&- 2>/dev/null || true
+  headers="$fixture/out/brew-download-headers.$1"
+  ( umask 077; : >"$headers" ) || return 1
+  header_sha_before=$(sha256_of "$headers")
+  header_inode_before=$(inode_of "$headers")
+  header_mode_before=$(python3 -c 'import os, sys; print(os.lstat(sys.argv[1]).st_mode & 0o777)' "$headers")
+  exec 9<>"$headers"
+}
+
 
 # run_shim_bounded <seconds> <output> <url> [extra args...]
 # Same as run_shim, but the whole invocation is capped. `bounded_status` is
@@ -2092,6 +2183,450 @@ if TEST_ADAPTER_ROOT="$repo" /usr/bin/ruby "$fixture/bridge-harness.rb" >"$bridg
 else
   bad "bridge harness exited nonzero: $(tail -1 "$bridge_out")"
 fi
+# ===========================================================================
+# 9. Homebrew asks for --dump-header so it can name the cache file from the
+#    upstream response chain. The same single upstream GET that Ghost streams
+#    must fill the side file Homebrew already opened, byte for byte, and only
+#    after Ghost published the body.
+# ===========================================================================
+export TEST_UNKNOWN_BODY="unknown-length-body"
+expected_body_sha=$(printf '%s\n' "$TEST_HTTP_BODY" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+
+# --- 9a. redirect + Content-Disposition with the real native curl -----------
+reset
+header_case redirect
+run_shim_native "$fixture/out/artifact.incomplete" "$origin/headers" --dump-header "$headers"
+dump_status=$status
+check "dump-header: the two-level download exits 0" '[ "$dump_status" -eq 0 ]'
+check "dump-header: Ghost streams the body into Homebrew's .incomplete name" \
+      '[ "$(cat "$fixture/out/artifact.incomplete")" = "$TEST_HTTP_BODY" ]'
+check "dump-header: the published file SHA-256 matches the origin body" \
+      '[ "$(sha256_of "$fixture/out/artifact.incomplete")" = "$expected_body_sha" ]'
+check "dump-header: --remote-time kept the final Last-Modified" \
+      'python3 -c "import os, sys; sys.exit(0 if int(os.stat(sys.argv[1]).st_mtime) == 1577836800 else 1)" "$fixture/out/artifact.incomplete"'
+check "dump-header: exactly one add and one wait share the returned task" \
+      '[ "$(add_count)" -eq 1 ] && [ "$(wait_count)" -eq 1 ] && [ "$(wait_ids 0)" = "$(add_task_id 0)" ]'
+check "dump-header: ghd received the absolute folder and the .incomplete basename" \
+      '[ "$(add_arg 0 --folder)" = "$fixture/out" ] && [ "$(add_arg 0 --name)" = "artifact.incomplete" ]'
+check "dump-header: no second native download ran behind Ghost" '[ "$(curl_events)" -eq 0 ]'
+check "dump-header: the side path never reaches a ghd call" \
+      '! grep -qF "$headers" "$TEST_GHD_CALLS"'
+check "dump-header: the adapter recorded one streaming relay" \
+      '[ "$(grep -c "relay-mode=stream" "$fixture/log/backend.log")" -eq 1 ]'
+check "dump-header: the backend reports the published transfer" \
+      'grep -q "backend=ghd outcome=published" "$fixture/log/backend.log"'
+check "dump-header: no response header value is written to the adapter log" \
+      '! grep -q "artifact-renamed\|Content-Disposition" "$fixture/log/backend.log"'
+
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+gets = [(row["path"], row["headers"]) for row in rows if row["method"] == "GET"]
+assert [path for path, _ in gets] == ["/headers", "/headers/artifact.bin"], gets
+for _, headers in gets:
+    pairs = [(name.lower(), value) for name, value in headers]
+    assert "range" not in [name for name, _ in pairs], pairs
+    assert ("user-agent", "curl/8.7.1") in pairs, pairs
+PY
+then ok "dump-header: one upstream GET per hop, no probe, Homebrew's user agent"
+else bad "dump-header: the upstream request sequence is wrong"
+fi
+
+header_sha_after=$(sha256_of "$headers")
+header_inode_after=$(inode_of "$headers")
+header_mode_after=$(python3 -c 'import os, sys; print(os.lstat(sys.argv[1]).st_mode & 0o777)' "$headers")
+parent_view=$(python3 - <<'PY'
+import hashlib, os
+print(hashlib.sha256(os.pread(9, os.fstat(9).st_size, 0)).hexdigest())
+PY
+)
+check "dump-header: the side file keeps its inode and 0600 mode" \
+      '[ "$header_inode_after" = "$header_inode_before" ] && [ "$header_mode_after" = "$header_mode_before" ] && python3 -c "import os, sys; sys.exit(0 if (os.lstat(sys.argv[1]).st_mode & 0o777) == 0o600 else 1)" "$headers"'
+check "dump-header: the descriptor Homebrew opened first reads the written chain" \
+      '[ -n "$parent_view" ] && [ "$parent_view" = "$header_sha_after" ] && [ "$header_sha_after" != "$header_sha_before" ]'
+/usr/bin/curl -q -sS -L --dump-header "$fixture/out/native.headers" \
+  -o /dev/null "$origin/headers" >/dev/null 2>&1
+if cmp -s "$headers" "$fixture/out/native.headers"; then
+  ok "dump-header: the chain is byte-for-byte what native curl writes"
+else
+  bad "dump-header: the chain differs from native curl's --dump-header output"
+fi
+if python3 - "$headers" <<'PY'
+import sys
+wire = open(sys.argv[1], "rb").read().decode("latin-1")
+assert wire.startswith("HTTP/1.1 302 Found\r\n"), wire[:40]
+assert "\r\nHTTP/1.1 200 OK\r\n" in wire, wire
+assert "Location: /headers/artifact.bin\r\n" in wire, wire
+assert ("Content-Disposition: attachment; filename=\"artifact-renamed.bin\"; "
+        "filename*=UTF-8''artifact%20renamed.bin\r\n") in wire, wire
+assert "Last-Modified: Wed, 01 Jan 2020 00:00:00 GMT\r\n" in wire, wire
+assert "X-Obs: caf\xe9\r\n" in wire, wire
+assert "caf\xc3\xa9" not in wire, wire
+assert wire.endswith("\r\n\r\n"), wire[-10:]
+assert "artifact.incomplete" not in wire, wire
+PY
+then ok "dump-header: the raw chain carries both hops, filename* and mtime"
+else bad "dump-header: the raw response chain is incomplete"
+fi
+if python3 - "$fixture/out/artifact.incomplete" "$TEST_HTTP_BODY" <<'PY'
+import sys
+body = open(sys.argv[1], "rb").read()
+assert body == (sys.argv[2] + "\n").encode(), body
+assert b"X-Obs" not in body and b"caf" not in body, body
+PY
+then ok "dump-header: the body is byte-exact with no header or trailer bytes"
+else bad "dump-header: header or trailer bytes leaked into the body"
+fi
+exec 9>&-
+
+# --- 9b. an unknown-length single stream ------------------------------------
+reset
+header_case unknown
+export TEST_GHD_ADD_MODE=stream
+run_shim_native "$fixture/out/unknown.bin" "$origin/stream/unknown.bin" --dump-header "$headers"
+unknown_status=$status
+check "dump-header unknown length: the download exits 0" '[ "$unknown_status" -eq 0 ]'
+check "dump-header unknown length: the whole stream is published" \
+      '[ "$(cat "$fixture/out/unknown.bin")" = "$TEST_UNKNOWN_BODY" ]'
+check "dump-header unknown length: the published size is the streamed size" \
+      '[ "$(wc -c <"$fixture/out/unknown.bin" | tr -d " ")" = "$(printf '%s\n' "$TEST_UNKNOWN_BODY" | wc -c | tr -d " ")" ]'
+check "dump-header unknown length: one add and one wait share the returned task" \
+      '[ "$(add_count)" -eq 1 ] && [ "$(wait_count)" -eq 1 ] && [ "$(wait_ids 0)" = "$(add_task_id 0)" ]'
+check "dump-header unknown length: the relay streamed without a probe" \
+      '[ "$(grep -c "relay-mode=stream" "$fixture/log/backend.log")" -eq 1 ] && [ "$(curl_events)" -eq 0 ]'
+if python3 - "$TEST_HTTP_LOG" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+gets = [row for row in rows if row["method"] == "GET"]
+assert [row["path"] for row in gets] == ["/stream/unknown.bin"], gets
+assert not [v for k, v in gets[0]["headers"] if k.lower() == "range"], gets[0]
+PY
+then ok "dump-header unknown length: one upstream GET without a range probe"
+else bad "dump-header unknown length: the upstream request sequence is wrong"
+fi
+if python3 - "$headers" <<'PY'
+import sys
+wire = open(sys.argv[1], "rb").read().decode("latin-1")
+assert wire.count("HTTP/1.1 200 OK\r\n") == 1, wire
+assert "Content-Length" not in wire, wire
+assert "Connection: close\r\n" in wire, wire
+PY
+then ok "dump-header unknown length: the final chain has no length and one hop"
+else bad "dump-header unknown length: the side file chain is wrong"
+fi
+/usr/bin/curl -q -sS --dump-header "$fixture/out/native-unknown.headers" \
+  -o /dev/null "$origin/stream/unknown.bin" >/dev/null 2>&1
+if cmp -s "$headers" "$fixture/out/native-unknown.headers"; then
+  ok "dump-header unknown length: the chain matches native curl byte for byte"
+else
+  bad "dump-header unknown length: the chain differs from native curl"
+fi
+exec 9>&-
+# --- 9c. the claimed path with the fake upstream curl ----------------------
+reset
+header_case fakecurl
+run_shim "$fixture/out/fake.bin" "https://downloads.example.test/fake.bin" --dump-header "$headers"
+check "dump-header fake curl: the download exits 0" '[ "$status" -eq 0 ]'
+check "dump-header fake curl: exactly one upstream curl session" '[ "$(curl_events)" -eq 1 ]'
+check "dump-header fake curl: Homebrew's side path never reaches the relay's curl" \
+      '! grep -qF "$headers" "$TEST_EVENTS" && ! grep -qF "$headers" "$TEST_GHD_CALLS"'
+check "dump-header fake curl: neither the side path nor its content reaches ghd" \
+      '! grep -qF "$headers" "$TEST_GHD_CALLS" && ! grep -q "artifact-renamed" "$TEST_GHD_CALLS"'
+check "dump-header fake curl: one add and one wait share the task" \
+      '[ "$(add_count)" -eq 1 ] && [ "$(wait_count)" -eq 1 ] && [ "$(wait_ids 0)" = "$(add_task_id 0)" ]'
+if python3 - "$headers" <<'PY'
+import sys
+expected = (b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nAccept-Ranges: bytes\r\n"
+            b"ETag: \"0123456789abcdef\"\r\n"
+            b"Last-Modified: Wed, 01 Jan 2020 00:00:00 GMT\r\n\r\n")
+assert open(sys.argv[1], "rb").read() == expected
+PY
+then ok "dump-header fake curl: the relay wrote the exact upstream header block"
+else bad "dump-header fake curl: the side file does not hold the relayed headers"
+fi
+exec 9>&-
+
+# --- 9d. forms curl keeps for itself: original argv and stdin survive ------
+dump_passthrough() {
+  local label="$1" want="$2"; shift 2
+  local args=("$@")
+  reset
+  "$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
+          --header "Accept-Language: en" --fail --progress-bar --silent \
+          --remote-time --output "$fixture/out/p.bin" --location \
+          "${args[@]}" https://downloads.example.test/p.bin \
+          >"$fixture/log/stdout" 2>"$fixture/log/stderr" <<<"stdin-payload"
+  local status=$?
+  check "$label: no Ghost task is created" '[ "$(add_count)" -eq 0 ]'
+  if [ -n "$want" ]; then
+    check "$label: the backend records the curl fallback ($want)" \
+          'grep -q "backend=curl" "$fixture/log/backend.log" && [ "$(reason)" = "'"$want"'" ]'
+  else
+    check "$label: the backend records the curl fallback" \
+          'grep -q "backend=curl" "$fixture/log/backend.log"'
+  fi
+  check "$label: exit status is preserved" '[ "$status" -eq 0 ]'
+  local recorded expected_line argument
+  recorded=$(grep '^curl ' "$TEST_EVENTS" | tail -1 | sed 's/^curl //')
+  expected_line="--disable --cookie /dev/null --globoff --user-agent curl/8.7.1 --header Accept-Language: en --fail --progress-bar --silent --remote-time --output $fixture/out/p.bin --location"
+  for argument in "${args[@]}"; do expected_line="$expected_line $argument"; done
+  expected_line="$expected_line https://downloads.example.test/p.bin"
+  if [ "$recorded" = "$expected_line" ]; then
+    ok "$label: curl received the original arguments unchanged"
+  else
+    bad "$label: curl arguments differ (want: $expected_line / got: $recorded)"
+  fi
+  check "$label: the body is written by curl" '[ "$(cat "$fixture/out/p.bin")" = "0123456789ab" ]'
+}
+
+dump_passthrough "dump-header to stdout" dump-header --dump-header -
+dump_passthrough "compact dump-header to stdout" "" -D-
+dump_passthrough "equals dump-header to stdout" "" --dump-header=-
+
+# A side file that is valid must stay untouched when another option forces the
+# original argv to native curl; the fallback hands --dump-header to curl whole.
+reset
+( umask 077; printf 'stale-side-file\n' >"$fixture/out/brew-download-headers.side" )
+"$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
+        --header "Accept-Language: en" --fail --progress-bar --silent \
+        --remote-time --output "$fixture/out/p.bin" --location \
+        --dump-header "$fixture/out/brew-download-headers.side" --tls-max 1.2 \
+        https://downloads.example.test/p.bin \
+        >"$fixture/log/stdout" 2>"$fixture/log/stderr"
+check "dump-header fallback: the unsupported option still falls back to curl" \
+      '[ "$(add_count)" -eq 0 ] && grep -q "backend=curl reason=unsupported-option" "$fixture/log/backend.log"'
+check "dump-header fallback: curl received the side file argument verbatim" \
+      'grep -Fq -- "--dump-header $fixture/out/brew-download-headers.side --tls-max 1.2" "$TEST_EVENTS"'
+check "dump-header fallback: native curl itself filled the side file" \
+      'grep -q "^HTTP/1.1 200 OK" "$fixture/out/brew-download-headers.side"'
+
+# stdin belongs to native curl on every fallback, even with --dump-header.
+reset
+TEST_CAPTURE_CURL="$fixture/log/capture.json" \
+  "$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
+          --header "Accept-Language: en" --fail --progress-bar --silent \
+          --remote-time --output "$fixture/out/p.bin" --location \
+          --dump-header - https://downloads.example.test/stdin-dump.bin \
+          >"$fixture/log/stdout" 2>"$fixture/log/stderr" <<<"stdin-payload"
+stdin_status=$?
+check "dump-header stdin: the fallback reports curl and exits with curl's status" \
+      '[ "$stdin_status" -eq 7 ] && [ "$(add_count)" -eq 0 ] && grep -q "backend=curl reason=dump-header" "$fixture/log/backend.log"'
+if python3 - "$fixture/log/capture.json" <<'PY'
+import json, sys
+argv, stdin = json.load(open(sys.argv[1], encoding="utf-8"))
+assert argv[argv.index("--dump-header") + 1] == "-", argv
+assert argv[argv.index("--output") + 1].endswith("/p.bin"), argv
+assert stdin == "stdin-payload\n", stdin
+PY
+then ok "dump-header stdin: curl received the original argv and the untouched stdin"
+else bad "dump-header stdin: the adapter changed the argv or consumed stdin"
+fi
+
+# `brew update` and the GitHub API ask for headers with a metadata call:
+# --output /dev/null, --write-out and a side file that may not exist yet. That
+# is not a body download, so the adapter must leave the whole argv to native
+# curl and report curl's own status.
+reset
+api_headers="$fixture/out/GITHUB_HEADERS"
+"$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
+        --header "Accept-Language: en" --fail --silent --show-error \
+        --output /dev/null --write-out "%{http_code}" \
+        --dump-header "$api_headers" \
+        https://api.github.test/repos/example >"$fixture/log/stdout" 2>"$fixture/log/stderr"
+api_status=$?
+check "metadata -D: the brew update shape still exits 0" '[ "$api_status" -eq 0 ]'
+check "metadata -D: no Ghost task is created" '[ "$(add_count)" -eq 0 ]'
+check "metadata -D: the whole argv reaches native curl" \
+      'grep -Fq -- "--output /dev/null --write-out" "$TEST_EVENTS" && grep -Fq -- "--dump-header '"$api_headers"'" "$TEST_EVENTS" && [ "$(curl_events)" -eq 1 ]'
+check "metadata -D: the backend reports a curl transfer, not a header failure" \
+      'grep -q "backend=curl" "$fixture/log/backend.log"'
+check "metadata -D: native curl created the side file" '[ -s "$api_headers" ]'
+
+# A HEAD metadata request is not a body download either.
+reset
+head_headers="$fixture/out/head.headers"
+"$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
+        --header "Accept-Language: en" --fail --silent --show-error --head \
+        --output /dev/null --dump-header "$head_headers" \
+        https://downloads.example.test/head.bin >"$fixture/log/stdout" 2>"$fixture/log/stderr"
+head_status=$?
+check "metadata -D: a HEAD request still exits 0" '[ "$head_status" -eq 0 ]'
+check "metadata -D: a HEAD request goes to native curl with its original argv" \
+      '[ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 1 ] && grep -Fq -- "--head" "$TEST_EVENTS"'
+check "metadata -D: a HEAD request records the curl fallback" \
+      'grep -q "backend=curl" "$fixture/log/backend.log"'
+# --- 9e. unsafe or ambiguous side-file targets fail closed -----------------
+dump_reject_run() {  # the caller has already reset and prepared the target
+  local label="$1" want="$2" target="$3"
+  ( umask 077; : >"$fixture/out/side.headers" )
+  "$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
+          --header "Accept-Language: en" --fail --progress-bar --silent \
+          --remote-time --output "$fixture/out/rejected.bin" --location \
+          --dump-header "$target" https://downloads.example.test/rejected.bin \
+          >"$fixture/log/stdout" 2>"$fixture/log/stderr"
+  local status=$?
+  check "$label: exits 23 without a Ghost task" '[ "$status" -eq 23 ] && [ "$(add_count)" -eq 0 ]'
+  check "$label: runs no native download" '[ "$(curl_events)" -eq 0 ]'
+  check "$label: reports reason=$want" '[ "$(reason)" = "'"$want"'" ]'
+  check "$label: leaves no payload" '[ ! -s "$fixture/out/rejected.bin" ]'
+  check "$label: leaves the unrelated side file empty" '[ ! -s "$fixture/out/side.headers" ]'
+}
+
+reset
+( umask 077; : >"$fixture/out/one.headers"; : >"$fixture/out/two.headers" )
+"$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
+        --header "Accept-Language: en" --fail --progress-bar --silent \
+        --remote-time --output "$fixture/out/rejected.bin" --location \
+        --dump-header "$fixture/out/one.headers" --dump-header "$fixture/out/two.headers" \
+        https://downloads.example.test/rejected.bin >"$fixture/log/stdout" 2>"$fixture/log/stderr"
+duplicate_status=$?
+check "dump-header duplicate: two side files stay native curl's business" \
+      '[ "$duplicate_status" -eq 0 ] && grep -q "backend=curl reason=dump-header" "$fixture/log/backend.log"'
+check "dump-header duplicate: no Ghost task and one native curl session" \
+      '[ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 1 ]'
+check "dump-header duplicate: curl received both original option pairs" \
+      'grep -Fq -- "--dump-header $fixture/out/one.headers --dump-header $fixture/out/two.headers" "$TEST_EVENTS"'
+check "dump-header duplicate: native curl wrote both side files" \
+      'grep -q "^HTTP/1.1 200 OK" "$fixture/out/one.headers" && grep -q "^HTTP/1.1 200 OK" "$fixture/out/two.headers"'
+
+reset
+dump_reject_run "dump-header target missing" headers-target "$fixture/out/absent.headers"
+reset
+mkdir -p "$fixture/out/side.dir"
+dump_reject_run "dump-header target is a directory" headers-target "$fixture/out/side.dir"
+reset
+( umask 077; : >"$fixture/out/open.headers" ); chmod 644 "$fixture/out/open.headers"
+dump_reject_run "dump-header target is group/other readable" headers-target "$fixture/out/open.headers"
+reset
+( umask 077; : >"$fixture/out/linked.headers" ); ln "$fixture/out/linked.headers" "$fixture/out/linked.other"
+dump_reject_run "dump-header target has a second hard link" headers-target "$fixture/out/linked.headers"
+reset
+( umask 077; : >"$fixture/out/real.headers" ); ln -s "$fixture/out/real.headers" "$fixture/out/symlink.headers"
+dump_reject_run "dump-header target is a symlink" headers-target "$fixture/out/symlink.headers"
+check "dump-header symlink: the link target is never written" '[ ! -s "$fixture/out/real.headers" ]'
+
+# A side file that is another request input, the payload, its sidecar or its
+# claim file is an alias the adapter must refuse before any origin request.
+reset
+( umask 077; : >"$fixture/out/jar.headers" )
+"$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
+        --header "Accept-Language: en" --fail --progress-bar --silent \
+        --remote-time --output "$fixture/out/rejected.bin" --location \
+        --cookie-jar "$fixture/out/jar.headers" --dump-header "$fixture/out/jar.headers" \
+        https://downloads.example.test/rejected.bin >"$fixture/log/stdout" 2>"$fixture/log/stderr"
+jar_alias_status=$?
+check "dump-header alias: the cookie jar alias is refused" \
+      '[ "$jar_alias_status" -eq 23 ] && [ "$(reason)" = "headers-conflict" ] && [ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 0 ]'
+check "dump-header alias: the cookie jar file is not modified" '[ ! -s "$fixture/out/jar.headers" ]'
+
+reset
+( umask 077; : >"$fixture/out/rejected.bin.ghd" )
+( umask 077; : >"$fixture/out/rejected.bin.ghd" )
+"$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
+        --header "Accept-Language: en" --fail --progress-bar --silent \
+        --remote-time --output "$fixture/out/rejected.bin" --location \
+        --dump-header "$fixture/out/rejected.bin.ghd" \
+        https://downloads.example.test/rejected.bin >"$fixture/log/stdout" 2>"$fixture/log/stderr"
+sidecar_status=$?
+check "dump-header alias: the adapter sidecar is refused" \
+      '[ "$sidecar_status" -ne 0 ] && [ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 0 ]'
+check "dump-header alias: the sidecar names the existing output or the conflict" \
+      'case "$(reason)" in existing-output|headers-conflict) true ;; *) false ;; esac'
+check "dump-header alias: the sidecar file is not truncated" '[ ! -s "$fixture/out/rejected.bin.ghd" ]'
+
+reset
+( umask 077; : >"$fixture/out/rejected.bin" )
+"$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
+        --header "Accept-Language: en" --fail --progress-bar --silent \
+        --remote-time --output "$fixture/out/rejected.bin" --location \
+        --dump-header "$fixture/out/rejected.bin" \
+        https://downloads.example.test/rejected.bin >"$fixture/log/stdout" 2>"$fixture/log/stderr"
+payload_alias_status=$?
+check "dump-header alias: the payload path is refused" \
+      '[ "$payload_alias_status" -ne 0 ] && [ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 0 ]'
+check "dump-header alias: the payload path names the existing output or the conflict" \
+      'case "$(reason)" in existing-output|headers-conflict) true ;; *) false ;; esac'
+check "dump-header alias: the payload path is not truncated" '[ ! -s "$fixture/out/rejected.bin" ]'
+
+reset
+mkdir -p "$fixture/out/alias-dir"; ln -s "$fixture/out" "$fixture/out/alias-dir/up"
+( umask 077; : >"$fixture/out/rejected.bin" )
+"$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
+        --header "Accept-Language: en" --fail --progress-bar --silent \
+        --remote-time --output "$fixture/out/alias-dir/up/rejected.bin" --location \
+        --dump-header "$fixture/out/rejected.bin" \
+        https://downloads.example.test/rejected.bin >"$fixture/log/stdout" 2>"$fixture/log/stderr"
+dir_alias_status=$?
+check "dump-header alias: a symlinked output directory alias is refused" \
+      '[ "$dir_alias_status" -ne 0 ] && [ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 0 ] && case "$(reason)" in existing-output|headers-conflict) true ;; *) false ;; esac'
+
+# The pre-existing cache rule is unchanged: an occupied payload is refused and
+# the side file stays as Homebrew left it.
+reset
+( umask 077; printf 'cached-bytes' >"$fixture/out/keep.bin"; : >"$fixture/out/keep.headers" )
+"$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
+        --header "Accept-Language: en" --fail --progress-bar --silent \
+        --remote-time --output "$fixture/out/keep.bin" --location \
+        --dump-header "$fixture/out/keep.headers" \
+        https://downloads.example.test/keep.bin >"$fixture/log/stdout" 2>"$fixture/log/stderr"
+cache_status=$?
+check "dump-header existing cache: the occupied payload is still refused" \
+      '[ "$cache_status" -eq 23 ] && [ "$(reason)" = "existing-output" ] && [ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 0 ]'
+check "dump-header existing cache: the cached bytes and side file are untouched" \
+      '[ "$(cat "$fixture/out/keep.bin")" = "cached-bytes" ] && [ ! -s "$fixture/out/keep.headers" ]'
+# --- 9f. failures after the claim never fill the side file -----------------
+reset
+header_case upstream
+export TEST_CURL_MODE=error
+run_shim "$fixture/out/upstream.bin" "https://downloads.example.test/upstream.bin" --dump-header "$headers"
+upstream_status=$status
+check "dump-header upstream failure: the native curl exit is preserved" '[ "$upstream_status" -ne 0 ] && [ "$upstream_status" -eq 7 ]'
+check "dump-header upstream failure: the reason is the native curl failure" \
+      '[ "$(reason)" = "upstream-curl" ] && [ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 1 ]'
+check "dump-header upstream failure: the side file stays empty" \
+      '[ ! -s "$headers" ] && [ "$(sha256_of "$headers")" = "$header_sha_before" ]'
+check "dump-header upstream failure: nothing is published" '[ ! -e "$fixture/out/upstream.bin" ]'
+exec 9>&-
+
+reset
+header_case waitfail
+export TEST_GHD_WAIT_MODE=fail
+run_shim "$fixture/out/wait.bin" "https://downloads.example.test/wait.bin" --dump-header "$headers"
+wait_status=$status
+check "dump-header wait failure: the download fails after one task" \
+      '[ "$wait_status" -ne 0 ] && [ "$(add_count)" -eq 1 ] && [ "$(wait_count)" -eq 1 ]'
+check "dump-header wait failure: the reason is the wait failure" '[ "$(reason)" = "ghd-wait" ]'
+check "dump-header wait failure: the side file stays empty" '[ ! -s "$headers" ]'
+check "dump-header wait failure: no native retry runs" '[ "$(curl_events)" -eq 1 ]'
+exec 9>&-
+
+# The replacement case: the path Homebrew opened is swapped for a new inode
+# while Ghost downloads. The adapter must not write the impostor file.
+reset
+header_case swap
+export TEST_GHD_ADD_MODE=swap-header TEST_GHD_SIDE_FILE="$headers"
+run_shim "$fixture/out/swap.bin" "https://downloads.example.test/swap.bin" --dump-header "$headers"
+swap_status=$status
+check "dump-header replacement: the swapped path is detected" \
+      '[ "$swap_status" -eq 23 ] && [ "$(reason)" = "headers-changed" ]'
+check "dump-header replacement: the impostor inode is left untouched" \
+      '[ "$(cat "$headers")" = "replacement-inode" ]'
+check "dump-header replacement: the original descriptor still sees no chain" \
+      '[ "$(python3 -c "import os; print(os.fstat(9).st_size)")" = "0" ]'
+check "dump-header replacement: one task and no native retry" \
+      '[ "$(add_count)" -eq 1 ] && [ "$(curl_events)" -eq 1 ]'
+exec 9>&-
+
+# --- 9g. the non-dump route is unchanged ----------------------------------
+reset
+untouched="$fixture/out/brew-download-headers.untouched"
+( umask 077; printf 'stale\n' >"$untouched" )
+run_shim_native "$fixture/out/plain.bin" "$origin/headers"
+check "non-dump: the ordinary redirect download still exits 0" '[ "$status" -eq 0 ]'
+check "non-dump: the body is published through one Ghost task" \
+      '[ "$(cat "$fixture/out/plain.bin")" = "$TEST_HTTP_BODY" ] && [ "$(add_count)" -eq 1 ]'
+check "non-dump: no side file is created or touched without --dump-header" \
+      '[ "$(cat "$untouched")" = "stale" ] && [ "$(ls "$fixture/out" | grep -c "brew-download-headers")" -eq 1 ]'
 # ===========================================================================
 # Summary
 # ===========================================================================

@@ -126,23 +126,42 @@ class BrewCurlGhd
     end
   end
 
-  BRIDGE_SIGNATURES = {
-    "080326f3e917c91918c03471d187102a6eb51a1debefb6e912d14217117d3469" =>
-      "06051f001f6e7303861fa0162ecc54c545f4af3e60298690cfd2bd69233bd254",
-    "be10b7dffab180298e4bab2d05a1ae28361e3e2e3e4fb9503776970f589d3e17" =>
-      "7a784c8477cbd0f0d37a0915536d4910523fbbf5f33850d80f7aa3a9c39377a8",
-  }.freeze
-  BRIDGE_DEPENDENCIES = {
-    "downloadable.rb" => "b9d03395ecae8ce31244f30ce9e4b16d8c2a4e225264ed248ada8a1e35871480",
-    "utils/curl.rb" => "16324848f2a30c5a10e50d0cfb8b7d9d7e8e6db37f084bd8843338f6e8c55795",
-  }.freeze
+  # Each audited Homebrew checkout is one exact tuple: the cask bridge file and
+  # every download dependency it relies on are verified together, so hashes from
+  # different groups can never be cross-accepted. Older groups stay valid.
+  BRIDGE_GROUPS = [
+    {
+      "cask/download.rb" => "080326f3e917c91918c03471d187102a6eb51a1debefb6e912d14217117d3469",
+      "download_strategy/curl_download_strategy.rb" => "06051f001f6e7303861fa0162ecc54c545f4af3e60298690cfd2bd69233bd254",
+      "downloadable.rb" => "b9d03395ecae8ce31244f30ce9e4b16d8c2a4e225264ed248ada8a1e35871480",
+      "utils/curl.rb" => "16324848f2a30c5a10e50d0cfb8b7d9d7e8e6db37f084bd8843338f6e8c55795",
+    },
+    {
+      "cask/download.rb" => "be10b7dffab180298e4bab2d05a1ae28361e3e2e3e4fb9503776970f589d3e17",
+      "download_strategy/curl_download_strategy.rb" => "7a784c8477cbd0f0d37a0915536d4910523fbbf5f33850d80f7aa3a9c39377a8",
+      "downloadable.rb" => "b9d03395ecae8ce31244f30ce9e4b16d8c2a4e225264ed248ada8a1e35871480",
+      "utils/curl.rb" => "16324848f2a30c5a10e50d0cfb8b7d9d7e8e6db37f084bd8843338f6e8c55795",
+    },
+    {
+      "cask/download.rb" => "be10b7dffab180298e4bab2d05a1ae28361e3e2e3e4fb9503776970f589d3e17",
+      "download_strategy/curl_download_strategy.rb" => "c5dc55e5f4589ee55bab067bed1abc275a99cf9dd7a6a437134192c1e1342d79",
+      "downloadable.rb" => "bb35106568dbe43617df8042b3c3cc5e6eaab3153f1be6144f0de06095659dbb",
+      "utils/curl.rb" => "16324848f2a30c5a10e50d0cfb8b7d9d7e8e6db37f084bd8843338f6e8c55795",
+    },
+  ].freeze
   PREFIX = "HOMEBREW_BREW_CURL_GHD_"
   FUNCTION = /^setup_curl\(\)\n\{\n.*?^\}\n/m
-  FUNCTION_SHA256 = "4811d0784bb75dc5162cd57fb2f2e3462b3b5ff8085c342a8accb7358132682d"
+  # Previously audited curl selection functions stay valid alongside the current
+  # Homebrew checkout's function, so enable/disable keeps working after upgrades.
+  FUNCTION_SHA256S = [
+    "4811d0784bb75dc5162cd57fb2f2e3462b3b5ff8085c342a8accb7358132682d",
+    "41e5bc538e72b121f1c3940c05707920710a460593cb15d783c2514996b5ff5a",
+  ].freeze
   ANCHOR = '  HOMEBREW_CURL="${HOMEBREW_SELECTED_TOOL:-/usr/bin/false}"' + "\n"
   FIXTURE = "brew-curl-ghd self-test\n"
   FIXTURE_TIME = "Wed, 01 Jan 2020 00:00:00 GMT"
-  BREW_RUBY_ENV = { "HOMEBREW_DEVELOPER" => "1", "HOMEBREW_NO_AUTO_UPDATE" => "1" }.freeze
+  REDIRECT_FINAL_NAME = "different-final-name.bin"
+  BREW_RUBY_ENV = { "HOMEBREW_DEVELOPER" => "1", "HOMEBREW_NO_AUTO_UPDATE" => "1", "HOMEBREW_NO_INSTALL_FROM_API" => "1" }.freeze
   USAGE = <<~TEXT
     brew-curl-ghd #{VERSION} · 使用 Ghost Downloader 下载 Homebrew 文件
 
@@ -301,22 +320,34 @@ class BrewCurlGhd
     ghost_instance.environment
     raise Error, "Homebrew 当前未选择 Ghost 适配器。运行 status 检查并用 enable 修复。" unless selection.first
 
-    server = TCPServer.new("127.0.0.1", 0)
-    port = server.local_address.ip_port
-    @fixture_gets = 0
-    @fixture_ranges = 0
-    worker = Thread.new { serve_fixture(server) }
+    has_defer = capture_brew("ruby", "-r", "download_strategy/curl_download_strategy", "-e",
+                             "puts(CurlDownloadStrategy.method_defined?(:use_download_headers?) ? 1 : 0)",
+                             env: BREW_RUBY_ENV) == "1"
+
+    range_server = TCPServer.new("127.0.0.1", 0)
+    @fixture_events = []
+    range_worker = Thread.new { serve_fixture(range_server) }
+
+    redirect_server = TCPServer.new("127.0.0.1", 0)
+    @redirect_events = []
+    redirect_worker = Thread.new { serve_redirect_fixture(redirect_server) }
+
     Dir.mktmpdir("brew-curl-ghd-test-") do |dir|
-      log = File.join(dir, "backend.log")
-      env = BREW_RUBY_ENV.merge("HOMEBREW_CACHE" => File.join(dir, "cache"), "#{PREFIX}LOG" => log)
-      env["#{PREFIX}TEST_URL"] = "http://127.0.0.1:#{port}/sample-1.0.bin"
-      env["#{PREFIX}TEST_SHA"] = Digest::SHA256.hexdigest(FIXTURE)
-      env["#{PREFIX}TEST_MTIME"] = Time.httpdate(FIXTURE_TIME).to_i.to_s
-      code = <<~RUBY
+      sha = Digest::SHA256.hexdigest(FIXTURE)
+      mtime = Time.httpdate(FIXTURE_TIME).to_i.to_s
+
+      # Range phase: an explicit header disables the deferred-filename path on
+      # Homebrew versions that have it, so the relay still negotiates Range.
+      range_log = File.join(dir, "range-backend.log")
+      env = BREW_RUBY_ENV.merge("HOMEBREW_CACHE" => File.join(dir, "cache"), "#{PREFIX}LOG" => range_log)
+      env["#{PREFIX}TEST_URL"] = "http://127.0.0.1:#{range_server.local_address.ip_port}/sample-1.0.bin"
+      env["#{PREFIX}TEST_SHA"] = sha
+      env["#{PREFIX}TEST_MTIME"] = mtime
+      range_code = <<~RUBY
         require "resource"
         require "digest"
-        resource = Resource.new("brew-curl-ghd-selftest")
-        resource.url ENV.fetch("#{PREFIX}TEST_URL")
+        resource = Resource.new("brew-curl-ghd-range-selftest")
+        resource.url ENV.fetch("#{PREFIX}TEST_URL"), headers: ["Accept: application/octet-stream"]
         resource.version "1.0"
         resource.sha256 ENV.fetch("#{PREFIX}TEST_SHA")
         resource.fetch
@@ -324,21 +355,66 @@ class BrewCurlGhd
         abort unless Digest::SHA256.file(path).hexdigest == ENV.fetch("#{PREFIX}TEST_SHA")
         abort unless path.mtime.to_i == ENV.fetch("#{PREFIX}TEST_MTIME").to_i
       RUBY
-      passed = system(env, @brew, "ruby", "-e", code, in: File::NULL, out: File::NULL, err: File::NULL)
-      lines = File.file?(log) ? File.readlines(log) : []
-      unless passed && @fixture_ranges >= 2 && @fixture_gets == @fixture_ranges &&
-             lines.include?("curl-ghd: backend=ghd outcome=published\n") && lines.include?("curl-ghd: relay=upstream-range\n")
-        reasons = File.file?(log) ? File.read(log).scan(/reason=([a-z-]+)/).flatten.uniq : []
-        raise Error, "自检未通过。检查 Ghost 是否可用、回环 HTTP 是否直连及 status。#{reasons.empty? ? '' : " 分流结果 #{reasons.join(', ')}。"}"
+      range_passed = system(env, @brew, "ruby", "-e", range_code, in: File::NULL, out: File::NULL, err: File::NULL)
+      range_lines = File.file?(range_log) ? File.readlines(range_log) : []
+      ranged_gets = @fixture_events.grep(/\AGET \/sample-1\.0\.bin bytes=/)
+      heads = @fixture_events.grep(/\AHEAD \/sample-1\.0\.bin\z/)
+      range_ok = range_passed &&
+                 @fixture_events.all? { |event| event == "HEAD /sample-1.0.bin" || event.match?(/\AGET \/sample-1\.0\.bin bytes=/) } &&
+                 ranged_gets.size >= 2 && ranged_gets.include?("GET /sample-1.0.bin bytes=0-0") && !heads.empty? &&
+                 range_lines.include?("curl-ghd: backend=ghd outcome=published\n") &&
+                 range_lines.include?("curl-ghd: relay=upstream-range\n")
+      unless range_ok
+        reasons = File.file?(range_log) ? File.read(range_log).scan(/reason=([a-z-]+)/).flatten.uniq : []
+        raise Error, "Range 自检未通过。检查 Ghost 是否可用、回环 HTTP 是否直连及 status。#{reasons.empty? ? '' : " 分流结果 #{reasons.join(', ')}。"}"
       end
-      puts "自检通过。Homebrew Resource 使用 Ghost，上游 Range 响应已验证，SHA-256 #{env.fetch("#{PREFIX}TEST_SHA")}，文件修改时间一致。"
+
+      # Deferred-filename phase: only supported Homebrew resolves the final name
+      # from the body response's Content-Disposition. The metadata HEAD still
+      # falls back to native curl, which is expected and allowed.
+      if has_defer
+        redirect_log = File.join(dir, "redirect-backend.log")
+        renv = BREW_RUBY_ENV.merge("HOMEBREW_CACHE" => File.join(dir, "redirect-cache"), "#{PREFIX}LOG" => redirect_log)
+        renv["#{PREFIX}TEST_URL"] = "http://127.0.0.1:#{redirect_server.local_address.ip_port}/redirect"
+        renv["#{PREFIX}TEST_SHA"] = sha
+        renv["#{PREFIX}TEST_MTIME"] = mtime
+        redirect_code = <<~RUBY
+          require "resource"
+          require "digest"
+          resource = Resource.new("brew-curl-ghd-redirect-selftest")
+          resource.url ENV.fetch("#{PREFIX}TEST_URL")
+          resource.version "1.0"
+          resource.sha256 ENV.fetch("#{PREFIX}TEST_SHA")
+          resource.fetch
+          path = resource.cached_download
+          abort "wrong-name" unless path.basename.to_s.end_with?("--#{REDIRECT_FINAL_NAME}")
+          abort unless Digest::SHA256.file(path).hexdigest == ENV.fetch("#{PREFIX}TEST_SHA")
+          abort unless path.mtime.to_i == ENV.fetch("#{PREFIX}TEST_MTIME").to_i
+        RUBY
+        redirect_passed = system(renv, @brew, "ruby", "-e", redirect_code, in: File::NULL, out: File::NULL, err: File::NULL)
+        redirect_lines = File.file?(redirect_log) ? File.readlines(redirect_log) : []
+        expected_events = ["GET /final/url-name.bin", "GET /redirect", "HEAD /final/url-name.bin", "HEAD /redirect"].sort
+        redirect_ok = redirect_passed &&
+                      @redirect_events.sort == expected_events &&
+                      @redirect_events.none? { |event| event.include?(" bytes=") } &&
+                      redirect_lines.include?("curl-ghd: backend=ghd outcome=published\n") &&
+                      redirect_lines.include?("curl-ghd: relay-mode=stream\n")
+        unless redirect_ok
+          reasons = File.file?(redirect_log) ? File.read(redirect_log).scan(/reason=([a-z-]+)/).flatten.uniq : []
+          raise Error, "响应头自检未通过。检查 Ghost、回环 HTTP 与 Content-Disposition 夹具。#{reasons.empty? ? '' : " 分流结果 #{reasons.join(', ')}。"}"
+        end
+      end
+
+      suffix = has_defer ? "旧 Range 路径与新版响应头/最终文件名路径均使用 Ghost" : "旧 Range 路径使用 Ghost，当前 Homebrew 无响应头阶段"
+      puts "自检通过。Homebrew Resource #{suffix}，SHA-256 #{sha}，文件修改时间一致。"
     end
   ensure
-    if worker
+    [range_worker, redirect_worker].compact.each do |worker|
       worker.kill
       worker.join
     end
-    server&.close
+    range_server&.close
+    redirect_server&.close
   end
 
   private
@@ -447,7 +523,7 @@ class BrewCurlGhd
   def compatible?(source)
     function = source[FUNCTION]
     function && source.scan(FUNCTION).size == 1 && source.scan(ANCHOR).size == 1 &&
-      Digest::SHA256.hexdigest(function) == FUNCTION_SHA256
+      FUNCTION_SHA256S.include?(Digest::SHA256.hexdigest(function))
   end
 
   def cask_plan(install:)
@@ -467,11 +543,14 @@ class BrewCurlGhd
     end
     return [original, clean] unless install
 
-    strategy_sha = BRIDGE_SIGNATURES[Digest::SHA256.hexdigest(clean)]
-    dependencies = BRIDGE_DEPENDENCIES.merge("download_strategy/curl_download_strategy.rb" => strategy_sha)
-    compatible = strategy_sha && dependencies.all? do |relative, sha|
-      path = File.join(@repository, "Library/Homebrew", relative)
-      !File.symlink?(path) && File.file?(path) && Digest::SHA256.file(path).hexdigest == sha
+    clean_sha = Digest::SHA256.hexdigest(clean)
+    compatible = BRIDGE_GROUPS.any? do |group|
+      next false unless group.fetch("cask/download.rb") == clean_sha
+
+      %w[download_strategy/curl_download_strategy.rb downloadable.rb utils/curl.rb].all? do |relative|
+        path = File.join(@repository, "Library/Homebrew", relative)
+        !File.symlink?(path) && File.file?(path) && Digest::SHA256.file(path).hexdigest == group.fetch(relative)
+      end
     end
     raise Error, "当前 Homebrew 的 cask 下载结构未经验证。请使用兼容的 Homebrew 检出。" unless compatible
 
@@ -538,15 +617,16 @@ class BrewCurlGhd
     loop do
       socket = server.accept
       begin
-        method = socket.gets.to_s.split.first
-        @fixture_gets += 1 if method == "GET"
+        method, path = socket.gets.to_s.split
         range = nil
         while (line = socket.gets) && !line.strip.empty?
           range = line[/\ARange:\s*bytes=([0-9]+-[0-9]*)\s*\r?\n\z/i, 1] || range
         end
+        @fixture_events << "#{method} #{path}#{range ? " bytes=#{range}" : ''}"
         body = FIXTURE
         fields = ["Content-Type: application/octet-stream", "Last-Modified: #{FIXTURE_TIME}",
-                  "ETag: \"#{Digest::SHA256.hexdigest(FIXTURE)}\"", "Accept-Ranges: bytes"]
+                  "ETag: \"#{Digest::SHA256.hexdigest(FIXTURE)}\"", "Accept-Ranges: bytes",
+                  "Content-Disposition: attachment; filename=\"sample-1.0.bin\""]
         status = "200 OK"
         if range
           first, last = range.split("-", 2)
@@ -559,11 +639,43 @@ class BrewCurlGhd
           body = FIXTURE.byteslice(first..last)
           fields << "Content-Range: bytes #{first}-#{last}/#{FIXTURE.bytesize}"
           status = "206 Partial Content"
-          @fixture_ranges += 1 if method == "GET"
         end
         fields << "Content-Length: #{body.bytesize}"
         socket.write("HTTP/1.1 #{status}\r\nConnection: close\r\n#{fields.join("\r\n")}\r\n\r\n")
         socket.write(body) if method == "GET"
+      rescue SystemCallError, IOError
+        # The caller can disconnect when a transfer has failed.
+      ensure
+        socket.close
+      end
+    end
+  end
+  REDIRECT_FINAL_PATH = "/final/url-name.bin"
+
+  def serve_redirect_fixture(server)
+    loop do
+      socket = server.accept
+      begin
+        method, path = socket.gets.to_s.split
+        @redirect_events << "#{method} #{path}"
+        while (line = socket.gets) && !line.strip.empty?
+        end
+        if path == "/redirect"
+          socket.write("HTTP/1.1 302 Found\r\nLocation: #{REDIRECT_FINAL_PATH}\r\nContent-Length: 0\r\n\r\n")
+          next
+        end
+        unless path == REDIRECT_FINAL_PATH
+          socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+          next
+        end
+        fields = ["Content-Type: application/octet-stream", "Last-Modified: #{FIXTURE_TIME}",
+                  "ETag: \"#{Digest::SHA256.hexdigest(FIXTURE)}\"", "Accept-Ranges: bytes"]
+        # The deferred path exists for origins that only disclose the final name
+        # on the body request; the metadata HEAD must not carry it.
+        fields << "Content-Disposition: attachment; filename=\"#{REDIRECT_FINAL_NAME}\"" if method == "GET"
+        fields << "Content-Length: #{FIXTURE.bytesize}"
+        socket.write("HTTP/1.1 200 OK\r\nConnection: close\r\n#{fields.join("\r\n")}\r\n\r\n")
+        socket.write(FIXTURE) if method == "GET"
       rescue SystemCallError, IOError
         # The caller can disconnect when a transfer has failed.
       ensure

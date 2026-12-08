@@ -31,6 +31,7 @@ class CurlGhd
   PREFIX = "HOMEBREW_BREW_CURL_GHD_"
   FLAGS = %w[--globoff -g --fail -f --silent -s --show-error -S --progress-bar --no-progress-meter].freeze
   BLOB_PATH = %r{\A/v2/homebrew/core/(?:[a-z0-9][a-z0-9+._-]*/)+blobs/sha256:([0-9a-f]{64})\z}
+  HEADER_DUMP_LIMIT = 1_048_576
 
   class UniqueJsonObject < Hash
     def []=(key, value)
@@ -48,6 +49,7 @@ class CurlGhd
     @curl = ENV.fetch("#{PREFIX}REAL_CURL", "/usr/bin/curl")
     @ghd = ENV["#{PREFIX}GHD"]
     @curl_options = []
+    @side_inputs = []
   end
 
   def run
@@ -75,12 +77,19 @@ class CurlGhd
       record("backend=curl reason=local-io")
     end
     # Nothing has read stdin or contacted the origin on a fallback path.
-    exec([@curl, @curl], *@original)
+    begin
+      check_header_path
+      exec([@curl, @curl], *@original)
+    rescue TransferError => e
+      transfer_failure(e.message)
+    end
+  ensure
+    @header_file&.close
   end
 
   def public_download
-    return unless @cask_request_json && @public_options && !@single_session &&
-                  ENV["HOMEBREW_NO_INSECURE_REDIRECT"].to_s.empty?
+    return if @header_file || !@cask_request_json || !@public_options || @single_session ||
+              !ENV["HOMEBREW_NO_INSECURE_REDIRECT"].to_s.empty?
 
     request = JSON.parse(@cask_request_json)
     return unless request.is_a?(Hash) && request["version"] == 1 && request["resolved_url"] == @url &&
@@ -203,6 +212,90 @@ class CurlGhd
     # Diagnostics never change the transfer's exit status.
   end
 
+  # Runs only after parse has confirmed a supported single-URL body download.
+  # Homebrew's update/API argv (--write-out, --head, non-body flags) already
+  # fell back untouched before this guard.
+  def claim_headers
+    return unless @header_value
+
+    @header_path = physical_path(@header_value)
+    @header_conflicts = header_conflicts
+    check_header_path
+    before = File.lstat(@header_path)
+    @header_file = File.open(@header_path, File::WRONLY | File::NOFOLLOW | File::NONBLOCK).binmode
+    @header_identity = identity(before)
+    check_header_path
+  rescue SystemCallError, IOError, ArgumentError
+    raise TransferError, "headers-target"
+  end
+
+  def collect_side_input(option, value)
+    case option
+    when "--cookie-jar", "-c"
+      @side_inputs << value if value != "-"
+    when "--cookie", "-b"
+      @side_inputs << value if value != File::NULL && !value.include?("=") && value != "-"
+    when "--header", "-H"
+      @side_inputs << value[1..-1] if value.start_with?("@") && value != "@-"
+    end
+  end
+
+  def header_conflicts
+    conflicts = @side_inputs.map { |path| physical_path(path) }
+    conflicts.concat([@output, "#{@output}.ghd", claim_path(File.dirname(@output), File.basename(@output))])
+  end
+
+  # The relay's curl receives --dump-header on a private pipe, never Homebrew's
+  # original path. Only after the body and header channel are verified is the
+  # chain written back through the already-open target FD.
+
+  def physical_path(path)
+    File.join(File.realpath(File.dirname(path)), File.basename(path))
+  end
+
+  def claim_path(folder, name)
+    key = name.downcase.unicode_normalize(:nfd)
+    File.join(folder, ".brew-curl-ghd-#{Digest::SHA256.hexdigest(key)}.lock")
+  end
+
+  def check_header_path
+    return unless @header_path
+
+    stat = File.lstat(@header_path)
+    valid = lambda { |item| item.file? && item.uid == Process.uid && item.nlink == 1 && (item.mode & 0o077).zero? }
+    unless valid.call(stat)
+      raise TransferError, @header_file ? "headers-changed" : "headers-target"
+    end
+    if @header_file
+      opened = @header_file.stat
+      unless valid.call(opened) && identity(opened) == @header_identity && identity(stat) == @header_identity
+        raise TransferError, "headers-changed"
+      end
+    end
+    @header_conflicts.each do |path|
+      if path == @header_path || (occupied?(path) && File.identical?(path, @header_path))
+        raise TransferError, "headers-conflict"
+      end
+    end
+  rescue SystemCallError, IOError, ArgumentError
+    raise TransferError, @header_file ? "headers-changed" : "headers-target"
+  end
+  def publish_headers(relay)
+    return unless @header_file
+
+    check_header_path
+    bytes = relay.response_headers
+    raise TransferError, "headers-empty" if bytes.nil? || bytes.empty?
+    raise TransferError, "headers-size" if bytes.bytesize > HEADER_DUMP_LIMIT
+
+    @header_file.rewind
+    @header_file.truncate(0)
+    @header_file.write(bytes)
+    @header_file.flush
+    check_header_path
+  end
+
+
   def parse
     args = @original.dup
     raise Fallback, "curlrc" unless %w[--disable -q].include?(args.shift)
@@ -221,6 +314,15 @@ class CurlGhd
         raise Fallback, "multiple-outputs" if @output
 
         @output = args.shift || raise(Fallback, "missing-value")
+
+      when "--dump-header", "-D"
+        # parse only records the target; claim_headers validates it after this
+        # request is confirmed as a supported body download. The value must not
+        # reach the relay's curl: a private stage path is substituted later.
+        value = args.shift || raise(Fallback, "missing-value")
+        raise Fallback, "dump-header" if @header_value
+
+        @header_value = value
       when "--user-agent", "-A", "--header", "-H", "--cookie", "-b", "--cookie-jar", "-c"
         value = args.shift || raise(Fallback, "missing-value")
         # curl itself reads @files and @- and preserves duplicate header order.
@@ -231,7 +333,7 @@ class CurlGhd
                                   (%w[--cookie -b].include?(option) && value != File::NULL) ||
                                   (%w[--header -H].include?(option) &&
                                    (value.start_with?("@") || value.match?(/\A(?:Cookie|Range|If-[^:;]+)[:;]/i)))
-
+        collect_side_input(option, value)
         case option
         when "--header", "-H" then @public_headers << value
         when "--user-agent", "-A" then @public_headers << "User-Agent: #{value}"
@@ -265,6 +367,7 @@ class CurlGhd
     end
 
     raise Fallback, "non-file-request" unless @location && @url && @output && !@output.empty? && @output != "-"
+
     raise Fallback, "url" unless @url.match?(%r{\Ahttps?://}) && !@url.match?(/[[:space:][:cntrl:]\\]/)
 
     uri = URI.parse(@url)
@@ -275,6 +378,9 @@ class CurlGhd
     # A pipe cannot rewind an error body on retry. With --fail curl suppresses
     # those bodies, allowing transient HTTP failures before the final response.
     raise Fallback, "retry-body" if @retry.to_i.positive? && !@fail
+    raise Fallback, "dump-header" if @header_value == "-" || @header_value == File::NULL
+
+    @single_session = true if @header_value
 
     @name = File.basename(@output)
     raise Fallback, "output-name" if @name.match?(/\A-|[[:cntrl:]]/) || %w[. ..].include?(@name) || @output.end_with?("/")
@@ -317,11 +423,12 @@ class CurlGhd
       raise TransferError, "output-busy"
     end
     @claimed = true
+    claim_headers
     lock_identity = identity(lock.stat)
     begin
       raise TransferError, "output-changed" unless same_parent? && !occupied?(@output) && !occupied?("#{@output}.ghd")
 
-      relay = public_download || Relay.new(@curl, @curl_options, @url, @fail, @single_session, method(:record))
+      relay = public_download || Relay.new(@curl, @curl_options, @url, @fail, @single_session, method(:record), !@header_file.nil?)
       relay.start
       # Origin I/O may already have changed a cookie jar. Every failure from
       # here on is final, including an add error or a malformed add response.
@@ -339,6 +446,7 @@ class CurlGhd
       raise TransferError, "relay-incomplete" unless relay.complete?
 
       validate_output(relay)
+      publish_headers(relay)
     ensure
       relay&.stop
       lock.close
@@ -463,15 +571,17 @@ class CurlGhd
     IDLE_SECONDS = 90
     Response = Struct.new(:code, :length, :range, :etag, :mtime)
     Link = Struct.new(:body, :waiter)
-    attr_reader :url, :size, :mtime
-
-    def initialize(curl, options, upstream, fail_http, single_session, log)
-      @command = [curl, "--disable", *options, "--include", "--no-buffer", "--suppress-connect-headers",
-                  "--proto", "=http,https"]
+    attr_reader :url, :size, :mtime, :response_headers
+    def initialize(curl, options, upstream, fail_http, single_session, log, header_dump = false)
+      @command = [curl, "--disable", *options, "--no-buffer", "--suppress-connect-headers", "--proto", "=http,https"]
+      @command << "--include" unless header_dump
       @upstream = upstream
       @fail_http = fail_http
       @stream = single_session
       @log = log
+      @header_dump = header_dump
+      @header_bytes = +"".b
+      @header_drained = false
       @mutex = Mutex.new
       @changed = ConditionVariable.new
       @sources = []
@@ -514,6 +624,7 @@ class CurlGhd
         end
       end
       check_failure
+      join_header_drain
     end
 
     def check_failure
@@ -557,14 +668,44 @@ class CurlGhd
     def start_stream(source = nil, response = nil)
       @stream = true
       @source = source || open_source(nil, STDIN)
-      @metadata = response || read_response(@source)
+      @metadata = response || read_response(@header_dump ? @header_rd : @source.body, waiter: @source.waiter)
       @size = @metadata.length
       @mtime = @metadata.mtime
+      drain_header_channel if @header_dump
     end
+    def drain_header_channel
+      @header_drain = Thread.new do
+        begin
+          while (chunk = @header_rd.readpartial(65_536))
+            @header_bytes << chunk
+            if @header_bytes.bytesize > HEADER_DUMP_LIMIT
+              @mutex.synchronize { @failure ||= 23 }
+              break
+            end
+          end
+        rescue EOFError, IOError, SystemCallError
+          # The native curl has closed the header channel.
+        end
+        @mutex.synchronize { @header_drained = true }
+      end
+    end
+
+    def join_header_drain
+      return unless @header_drain
+
+      @header_drain.join
+      @header_rd&.close unless @header_rd&.closed?
+      raise TransferError, "headers-size" if @header_bytes.bytesize > HEADER_DUMP_LIMIT
+    end
+
+    def response_headers
+      @mutex.synchronize { @header_drained ? @header_bytes.dup : nil }
+    end
+    public :response_headers
 
     def probe
       source = open_source("0-0")
-      response = read_response(source, probe: true)
+      response = read_response(source.body, probe: true, waiter: source.waiter)
       if response.code == 200 && !response.range
         # The origin ignored Range. Reuse this very response, including its
         # buffered headers and unread body, as the single-source transfer.
@@ -600,11 +741,19 @@ class CurlGhd
       args = @command.dup
       args.concat(["--range", range]) if range
       args.concat(["--header", "If-Range: #{@validator}"]) if range && @validator
+      spawn_options = { in: input, out: writer, err: File::NULL }
+      if @header_dump
+        @header_rd, @header_wr = IO.pipe
+        @header_rd.binmode
+        args.concat(["--dump-header", "/dev/fd/#{@header_wr.fileno}"])
+        spawn_options[@header_wr.fileno] = @header_wr
+      end
       args.concat(["--", @upstream])
       @mutex.synchronize do
         raise TransferError, "relay-stopped" if @stopping
 
-        pid = Process.spawn(*args, in: input, out: writer, err: File::NULL)
+        pid = Process.spawn(*args, spawn_options)
+        @header_wr&.close if @header_dump
         link = Link.new(body, Process.detach(pid))
         body.binmode
         @sources << link
@@ -612,6 +761,7 @@ class CurlGhd
       end
     rescue SystemCallError, IOError, TransferError
       body&.close unless body&.closed?
+      @header_rd&.close unless @header_rd&.closed?
       raise
     ensure
       writer&.close
@@ -637,17 +787,21 @@ class CurlGhd
       # A concurrent stop can already have closed the descriptor.
     end
 
-    def read_response(link, probe: false)
+    def read_response(io, probe: false, waiter: nil)
       Timeout.timeout(IDLE_SECONDS) do
         128.times do
-          line = link.body.gets("\n", HEADER_LIMIT)
+          line = io.gets("\n", HEADER_LIMIT)
           raise EOFError unless line
 
           code = line[/\AHTTP\/\d(?:\.\d)? (\d{3})(?: |\r?\n)/, 1].to_i
           raise TransferError, "relay-upstream" if code.zero?
 
-          headers = read_headers(link.body, HEADER_LIMIT)
-          next if (100..199).cover?(code) || ([301, 302, 303, 307, 308].include?(code) && headers["location"].size == 1)
+          capture = @header_dump ? line.dup : nil
+          headers = read_headers(io, HEADER_LIMIT, capture)
+          @header_bytes << capture if capture
+          raise TransferError, "headers-size" if @header_bytes.bytesize > HEADER_DUMP_LIMIT
+          next if (100..199).cover?(code)
+          next if ([301, 302, 303, 307, 308].include?(code) && headers["location"].size == 1)
           next if @fail_http && !probe && code >= 400
 
           return response(code, headers)
@@ -655,8 +809,9 @@ class CurlGhd
       end
       raise TransferError, "relay-redirects"
     rescue EOFError, Timeout::Error
-      if link.waiter.join(0.2) && !link.waiter.value.success?
-        raise TransferError.new("upstream-curl", link.waiter.value.exitstatus || 1)
+      source_waiter = waiter || @source&.waiter
+      if source_waiter && source_waiter.join(0.2) && !source_waiter.value.success?
+        raise TransferError.new("upstream-curl", source_waiter.value.exitstatus || 1)
       end
       raise TransferError, "relay-upstream"
     end
@@ -791,7 +946,7 @@ class CurlGhd
       @mutex.synchronize { @active += 1 }
       begin
         source = open_source("#{range.first}-#{range.last}")
-        actual = read_response(source)
+        actual = read_response(source.body, waiter: source.waiter)
         unless actual.code == 206 && actual.length == range.size && actual.range == [range.first, range.last, @size] &&
                actual.etag == @metadata.etag && actual.mtime == @metadata.mtime
           @mutex.synchronize { @failure ||= 23 }
@@ -877,11 +1032,12 @@ class CurlGhd
       [method, target, version, read_headers(socket, HEADER_LIMIT - line.bytesize)]
     end
 
-    def read_headers(io, remaining)
+    def read_headers(io, remaining, capture = nil)
       headers = Hash.new { |hash, key| hash[key] = [] }
       loop do
         line = io.gets("\n", remaining)
         raise TransferError, "relay-headers" unless line && line.bytesize < remaining && line.end_with?("\n")
+        capture << line if capture
         return headers if line == "\r\n" || line == "\n"
 
         remaining -= line.bytesize
