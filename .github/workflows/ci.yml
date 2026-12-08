@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run offline tests
+        shell: bash
+        run: |
+          scratch="$(mktemp -d /tmp/ghd-ci.XXXXXX)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          # Keep Unix socket paths short and resolve macOS's /tmp symlink.
+          BREW_CURL_GHD_TEST_ROOT="$(cd "$scratch" && pwd -P)"
+          export BREW_CURL_GHD_TEST_ROOT
+          python3 test/homebrew_integration.py --offline
