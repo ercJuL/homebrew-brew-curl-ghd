@@ -14,9 +14,8 @@ require "uri"
 require_relative "ghost-instance"
 require_relative "homebrew-compat"
 
-# Ghost's ranges are streamed upstream through native curl. Stateful requests
-# use one native curl session and one Ghost body reader, without a body spool.
-# Both modes keep upstream credentials private and write directly via Ghost.
+# Protected downloads use a real HTTPS upstream when their semantics can be
+# preserved. Ordinary requests retain the native-curl relay.
 class CurlGhd
   class Fallback < StandardError; end
   class TransferError < StandardError
@@ -68,11 +67,11 @@ class CurlGhd
       warn "curl-ghd: transfer failed (#{e.message}). Check Ghost and retry the download."
       return @direct ? 1 : e.code
     rescue Fallback, GhostInstance::Unavailable => e
-      return transfer_failure(e.message) if @claimed
+      return transfer_failure(e.message) if @claimed || @protected_route
 
       record("backend=curl reason=#{e.message}")
     rescue SystemCallError, IOError, ArgumentError, Timeout::Error
-      return transfer_failure("local-io") if @claimed
+      return transfer_failure("local-io") if @claimed || @protected_route
 
       record("backend=curl reason=local-io")
     end
@@ -87,40 +86,178 @@ class CurlGhd
     @header_file&.close
   end
 
-  def public_download
-    return if @header_file || !@cask_request_json || !@public_options || @single_session ||
-              !ENV["HOMEBREW_NO_INSECURE_REDIRECT"].to_s.empty?
+  def direct_required?
+    @digest || BrewCurlGhd::DirectRequest.signed?(@url) ||
+      BrewCurlGhd::DirectRequest.one_use?(@url) ||
+      BrewCurlGhd::DirectRequest.protected_headers?(@public_headers)
+  end
+
+  def cask_request
+    return unless @cask_request_json
 
     request = JSON.parse(@cask_request_json)
-    return unless request.is_a?(Hash) && request["version"] == 1 && request["resolved_url"] == @url &&
-                  request["output"] == @output && BrewCurlGhd::PublicRequest.url?(request["url"])
+    return unless request.is_a?(Hash) && [1, 2].include?(request["version"]) &&
+                  request["resolved_url"] == @url && request["output"] == @output &&
+                  (BrewCurlGhd::DirectRequest.url?(request["url"]) || BrewCurlGhd::PublicRequest.url?(request["url"])) &&
+                  request["headers"].is_a?(Hash) &&
+                  request["headers"].all? { |key, value| key.is_a?(String) && value.is_a?(String) } &&
+                  BrewCurlGhd::DirectRequest.headers(request["headers"].map { |key, value| "#{key}: #{value}" }) == request["headers"] &&
+                  (request["size"].nil? || (request["size"].is_a?(Integer) && request["size"] >= 0))
 
-    headers = BrewCurlGhd::PublicRequest.headers(@public_headers)
-    declared = request["headers"]
-    return unless headers && declared.is_a?(Hash) &&
-                  declared.all? { |key, value| key.is_a?(String) && value.is_a?(String) }
-    return unless BrewCurlGhd::PublicRequest.headers(declared.map { |key, value| "#{key}: #{value}" }) == declared
-    return if declared.any? { |key, value| headers.key?(key) && headers[key] != value }
-
-    headers = headers.merge(declared).each_with_object({}) { |(key, value), result| result[key.split("-").map(&:capitalize).join("-")] = value }
-    return unless public_preset?(headers)
-    return unless request["size"].nil? || (request["size"].is_a?(Integer) && request["size"] >= 0)
-
-    mtime = Time.httpdate(request["mtime"]) if request["mtime"].is_a?(String)
-    @direct = true
-    @digest = nil # Homebrew owns the final cask SHA; never reread its body here.
-    record("transport=original-url")
-    PublicDownload.new(request["url"], headers, request["size"], mtime)
+    request
   rescue JSON::ParserError, ArgumentError
     nil
   end
 
-  def public_preset?(headers)
+  def direct_download
+    request = cask_request
+    public_cask = request && BrewCurlGhd::PublicRequest.url?(request["url"]) &&
+      BrewCurlGhd::PublicRequest.headers(request["headers"].map { |key, value| "#{key}: #{value}" }) &&
+      !BrewCurlGhd::DirectRequest.protected_headers?(@public_headers) && !@digest
+    protected_request = (!public_cask && direct_required?) || (request &&
+      (BrewCurlGhd::DirectRequest.signed?(request["url"]) ||
+       BrewCurlGhd::DirectRequest.protected_headers?(request["headers"].map { |key, value| "#{key}: #{value}" })))
+    return unless protected_request || request
+    return if !protected_request && !BrewCurlGhd::PublicRequest.headers(@public_headers)
+    # Commit before consuming @- or contacting an origin. No fallback can replay it.
+    return if !protected_request && (@header_value || @redirect_policy || @single_session ||
+                                    !ENV["HOMEBREW_NO_INSECURE_REDIRECT"].to_s.empty?)
+    @direct = true
+    raise TransferError, "direct-response-headers-unavailable" if @header_value
+    raise TransferError, "direct-redirect-policy" if @redirect_policy || !ENV["HOMEBREW_NO_INSECURE_REDIRECT"].to_s.empty?
+    raise TransferError, "direct-session-semantics" unless @public_options
+    raise TransferError, "direct-url" unless BrewCurlGhd::DirectRequest.url?(@url) || (!protected_request && BrewCurlGhd::PublicRequest.url?(@url))
+    raise TransferError, "direct-one-use" if BrewCurlGhd::DirectRequest.one_use?(@url) ||
+                                                (request && BrewCurlGhd::DirectRequest.one_use?(request["url"]))
+
+    headers = read_direct_headers
+    raise TransferError, "direct-proxy-header" if headers.keys.any? { |key| key.start_with?("proxy-") }
+    raise TransferError, "direct-session-headers" if headers.keys.any? { |key| key == "cookie" || key == "range" || key.start_with?("if-") || %w[host content-length transfer-encoding connection upgrade].include?(key) }
+
+    upstream = @url
+    public_headers = BrewCurlGhd::PublicRequest.headers(headers.map { |key, value| "#{key}: #{value}" })
+    if protected_request && request && request["url"] != @url
+      # Homebrew's parsed destination is authoritative. Across origins all caller
+      # headers are discarded; on same-origin redirects keep its surviving fields.
+      unless same_origin?(request["url"], @url)
+        headers = {}
+        public_headers = {}
+      end
+      raise TransferError, "direct-resolved-headers" unless public_headers
+
+      record("transport=resolved-url")
+    elsif public_headers
+      upstream = request["url"] if request
+      record("transport=original-url")
+    else
+      raise TransferError, "direct-signed-auth" if BrewCurlGhd::DirectRequest.signed?(upstream)
+
+      upstream = resolve_direct_location(upstream, headers, ghcr_blob: @digest)
+      public_headers = {} # Drop ALL caller fields before crossing the origin.
+      record("transport=resolved-url")
+    end
+    raise TransferError, "direct-one-use" if BrewCurlGhd::DirectRequest.one_use?(upstream)
+
+    # Check even for a resolved URL; Ghost merges its GUI preset at add time.
+    public_headers = public_headers.each_with_object({}) { |(key, value), result| result[key.split("-").map(&:capitalize).join("-")] = value }
+    unless public_preset?(public_headers, protected_request)
+      @direct = false unless protected_request
+      return unless protected_request
+
+      raise TransferError, "direct-preset"
+    end
+
+    mtime = Time.httpdate(request["mtime"]) if request && request["mtime"].is_a?(String)
+    PublicDownload.new(upstream, public_headers, request && request["size"], mtime)
+  rescue ArgumentError
+    raise TransferError, "direct-metadata"
+  end
+
+  def same_origin?(left, right)
+    first, second = URI.parse(left), URI.parse(right)
+    [first.scheme, first.host.downcase, first.port] == [second.scheme, second.host.downcase, second.port]
+  end
+  def read_direct_headers
+    values = @public_headers.flat_map do |value|
+      next [value] unless value.start_with?("@")
+
+      bytes = if value == "@-"
+        raise TransferError, "direct-header-stdin" if @stdin_headers_read
+
+        @stdin_headers_read = true
+        STDIN.read(BrewCurlGhd::DirectRequest::LIMIT + 1)
+      else
+        File.open(value[1..-1], File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+          raise TransferError, "direct-header-file" unless file.stat.file? && file.stat.size <= BrewCurlGhd::DirectRequest::LIMIT
+
+          file.read(BrewCurlGhd::DirectRequest::LIMIT + 1)
+        end
+      end
+      raise TransferError, "direct-header-size" if bytes.bytesize > BrewCurlGhd::DirectRequest::LIMIT
+
+      bytes.split(/\r?\n/).reject(&:empty?)
+    end
+    headers = BrewCurlGhd::DirectRequest.headers(values) || raise(TransferError, "direct-header-semantics")
+    headers["user-agent"] = @user_agent if @user_agent && !headers.key?("user-agent")
+    headers
+  rescue SystemCallError, IOError, ArgumentError
+    raise TransferError, "direct-header-file"
+  end
+
+  def resolve_direct_location(upstream, headers, ghcr_blob: false)
+    # One origin-only request; never follow redirects or retry. GHCR's HEAD
+    # does not disclose its CDN, so only a bounded GET of the unsigned blob is
+    # used there. Never contact the signed destination here.
+    args = [@curl, "--disable", "--silent", "--suppress-connect-headers",
+            "--proto", "=https", "--max-redirs", "0", "--max-time", "30", "--header", "@-", "--url", upstream]
+    if ghcr_blob
+      args += ["--max-filesize", "1", "--dump-header", "-", "--output", File::NULL]
+    else
+      args.insert(2, "--head")
+    end
+    bytes = nil
+    status = nil
+    Open3.popen2(*args, err: File::NULL) do |input, output, waiter|
+      begin
+        Timeout.timeout(35) do
+          input.write(headers.map { |key, value| "#{key}: #{value}\n" }.join)
+          input.close
+          bytes = output.read(BrewCurlGhd::DirectRequest::LIMIT + 1)
+          raise TransferError, "direct-origin-headers" if bytes.bytesize > BrewCurlGhd::DirectRequest::LIMIT
+
+          status = waiter.value
+        end
+      ensure
+        reap(waiter.pid) if waiter.alive?
+      end
+    end
+    raise TransferError, ghcr_blob ? "direct-origin-get" : "direct-origin-head" unless status.success?
+
+    blocks = bytes.split(/\r\n\r\n/)
+    blocks.shift while blocks.first&.match?(/\AHTTP\/\d(?:\.\d)? 1\d\d(?: |\r\n)/)
+    raise TransferError, "direct-origin-response" unless blocks.size == 1
+
+    lines = blocks.first.split("\r\n")
+    raise TransferError, "direct-origin-response" unless lines.shift&.match?(/\AHTTP\/\d(?:\.\d)? (?:301|302|303|307|308)(?: |\z)/)
+
+    fields = lines.map { |line| BrewCurlGhd::DirectRequest::FIELD.match(line) }
+    raise TransferError, "direct-origin-response" unless fields.all?
+
+    locations = fields.select { |field| field[1].casecmp("location").zero? }.map { |field| field[2] }
+    location = locations.first
+    unless locations.size == 1 && BrewCurlGhd::DirectRequest.url?(location) && BrewCurlGhd::DirectRequest.signed?(location)
+      raise TransferError, "direct-origin-location"
+    end
+    location
+  rescue SystemCallError, IOError, Timeout::Error
+    raise TransferError, ghcr_blob ? "direct-origin-get" : "direct-origin-head"
+  end
+  def public_preset?(headers, protected_request = false)
     path = File.join(Etc.getpwuid(Process.uid).dir, "Library/Application Support/GhostDownloader/UserConfig.json")
     return false unless File.exist?(path) || File.symlink?(path)
 
     File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
-      return false unless file.stat.file? && file.stat.uid == Process.uid && file.stat.size <= 1_048_576
+      return false unless file.stat.file? && file.stat.uid == Process.uid && file.stat.size <= 1_048_576 && (file.stat.mode & 0o022).zero?
 
       config = JSON.parse(file.read(1_048_577), object_class: UniqueJsonObject)
       return false unless config.is_a?(Hash)
@@ -141,6 +278,8 @@ class CurlGhd
       preset = selected["headers"]
       return false unless preset.is_a?(Hash) && preset.keys.all? { |key| key.is_a?(String) }
       return false unless preset.keys.map(&:downcase).uniq.size == preset.size
+      return false unless preset.values.all? { |value| value.is_a?(String) && !value.match?(/[[:cntrl:]]/) }
+      return false if protected_request && preset.any? { |key, value| key.casecmp("cookie").zero? && !value.empty? }
 
       safe_names = BrewCurlGhd::PublicRequest::HEADER_NAMES + %w[
         cookie accept-encoding connection cache-control pragma dnt priority
@@ -336,7 +475,7 @@ class CurlGhd
         collect_side_input(option, value)
         case option
         when "--header", "-H" then @public_headers << value
-        when "--user-agent", "-A" then @public_headers << "User-Agent: #{value}"
+        when "--user-agent", "-A" then @user_agent = value
         when "--cookie", "-b" then @public_options = false unless value == File::NULL
         else @public_options = false
         end
@@ -345,7 +484,7 @@ class CurlGhd
         value = args.shift || raise(Fallback, "missing-value")
         raise Fallback, "redirect-policy" unless %w[=https =http,https].include?(value)
 
-        @public_options = false
+        @redirect_policy = true
         @curl_options.concat([option, value])
       when "--retry"
         value = args.shift
@@ -375,6 +514,9 @@ class CurlGhd
     if !@globoff && [uri.path, uri.query, uri.fragment].compact.any? { |part| part.match?(/[{}\[\]]/) }
       raise Fallback, "url-glob"
     end
+    @digest = uri.path[BLOB_PATH, 1] if uri.scheme == "https" && uri.host.downcase == "ghcr.io" && uri.port == 443
+    @protected_route = direct_required?
+    @direct = true if @protected_route
     # A pipe cannot rewind an error body on retry. With --fail curl suppresses
     # those bodies, allowing transient HTTP failures before the final response.
     raise Fallback, "retry-body" if @retry.to_i.positive? && !@fail
@@ -390,10 +532,8 @@ class CurlGhd
     @parent_identity = identity(File.stat(@folder))
     raise TransferError, "existing-output" if occupied?(@output) || occupied?("#{@output}.ghd")
     raise Fallback, "missing-ghd" unless @ghd && @ghd.start_with?("/") && File.file?(@ghd) && File.executable?(@ghd)
-
     @ghost_instance = GhostInstance.new
     @ghost_instance.environment
-    @digest = uri.path[BLOB_PATH, 1] if uri.scheme == "https" && uri.host == "ghcr.io" && uri.port == 443
   rescue URI::Error
     raise Fallback, "url"
   end
@@ -428,7 +568,7 @@ class CurlGhd
     begin
       raise TransferError, "output-changed" unless same_parent? && !occupied?(@output) && !occupied?("#{@output}.ghd")
 
-      relay = public_download || Relay.new(@curl, @curl_options, @url, @fail, @single_session, method(:record), !@header_file.nil?)
+      relay = direct_download || Relay.new(@curl, @curl_options, @url, @fail, @single_session, method(:record), !@header_file.nil?)
       relay.start
       # Origin I/O may already have changed a cookie jar. Every failure from
       # here on is final, including an add error or a malformed add response.

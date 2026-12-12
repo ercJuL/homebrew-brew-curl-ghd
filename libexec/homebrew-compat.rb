@@ -15,7 +15,6 @@ class BrewCurlGhd
   class Error < StandardError; end
 
   VERSION = "0.2.0"
-  GHD_VERSIONS = %w[4.6.4 4.6.5].freeze
   # These helpers are shared by the request bridge and its curl child. Only
   # public, dictionary-equivalent headers can be replayed by Ghost's CLI.
   module PublicRequest
@@ -59,17 +58,81 @@ class BrewCurlGhd
     end
   end
 
+  # This describes representable requests, not an assertion that a URL is public
+  # or reusable. Never decode/re-encode a signed URL when passing it to Ghost.
+  module DirectRequest
+    LIMIT = 65_536
+    FIELD = /\A([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*([^\r\n\x00]*)\z/
+
+    def self.url?(value)
+      return false unless value.is_a?(String) && !value.match?(/[[:space:][:cntrl:]\\]/)
+
+      uri = URI.parse(value)
+      uri.is_a?(URI::HTTPS) && uri.host && !uri.userinfo && !uri.fragment && !uri.path.match?(/\.torrent\z/i)
+    rescue URI::Error
+      false
+    end
+
+    def self.signed?(value)
+      query = URI.parse(value).query
+      query && URI.decode_www_form(query).any? do |key, _|
+        key.match?(/(?:sig|token|credential|expires|policy|key-pair-id|auth|secret|password)|\A(?:se|sp|sv|sas)\z/i)
+      end
+    rescue URI::Error, ArgumentError
+      true # An ambiguous query must not silently enter the replaying relay.
+    end
+
+    def self.one_use?(value)
+      query = URI.parse(value).query
+      query && URI.decode_www_form(query).any? { |key, entry| key.match?(/\A(?:one[-_]?time|single[-_]?use|once)\z/i) && !%w[0 false].include?(entry.downcase) }
+    rescue URI::Error, ArgumentError
+      true
+    end
+
+    def self.headers(values)
+      return unless values.is_a?(Array) && values.all? { |value| value.is_a?(String) } && values.sum(&:bytesize) <= LIMIT
+
+      result = {}
+      values.each do |value|
+        field = FIELD.match(value)
+        return unless field && !field[2].empty? && !field[2].match?(/[\x00-\x08\x0a-\x1f\x7f]/)
+
+        name = field[1].downcase
+        return if result.key?(name)
+
+        result[name] = field[2]
+      end
+      result
+    end
+
+    def self.protected_headers?(values)
+      return true unless values.is_a?(Array) && values.all? { |value| value.is_a?(String) } &&
+                        values.sum(&:bytesize) <= LIMIT
+
+      values.each do |value|
+        field = FIELD.match(value)
+        return true unless field && !field[2].empty? && !field[2].match?(/[\x00-\x08\x0a-\x1f\x7f]/)
+
+        return true unless PublicRequest::HEADER_NAMES.include?(field[1].downcase)
+      end
+
+      false
+    end
+  end
   # Prepended only to Cask::Download by the reversible installation block.
   module CaskRequest
     def downloader
       unless instance_variable_defined?(:@brew_curl_ghd_public_request)
         declared = cask.url
+        if declared && DirectRequest.one_use?(declared.to_s)
+          raise Error, "direct-one-use: Ghost probes and retries cannot preserve a one-use Cask request. Use a reusable download URL."
+        end
         specs = declared&.specs || {}
         safe_specs = specs.keys.all? { |key| %i[user_agent headers header].include?(key) }
         headers = [*specs[:headers], *specs[:header]]
-        public_headers = PublicRequest.headers(headers)
-        @brew_curl_ghd_public_request = if checksum && declared && PublicRequest.url?(declared.to_s) && safe_specs && public_headers
-          { "url" => declared.to_s.dup.freeze, "headers" => public_headers.freeze }.freeze
+        declared_headers = DirectRequest.headers(headers)
+        @brew_curl_ghd_public_request = if checksum && declared && (PublicRequest.url?(declared.to_s) || DirectRequest.url?(declared.to_s)) && safe_specs && declared_headers
+          { "url" => declared.to_s.dup.freeze, "headers" => declared_headers.freeze }.freeze
         end
       end
       strategy = super
@@ -84,6 +147,15 @@ class BrewCurlGhd
   module CaskStrategy
     attr_writer :brew_curl_ghd_request
 
+    # Reuse Homebrew's existing HEAD-derived filename path for signed Casks.
+    # This changes no GET metadata into fabricated response headers. Explicit
+    # --dump-header callers still reach the shim and fail when unsupported.
+    def use_download_headers?
+      return false if @brew_curl_ghd_request && DirectRequest.signed?(@brew_curl_ghd_request.fetch("url"))
+
+      super
+    end
+
     private
 
     def _fetch(url:, resolved_url:, timeout:)
@@ -91,7 +163,7 @@ class BrewCurlGhd
       @brew_curl_ghd_body_request = nil
       if @brew_curl_ghd_request && url == @brew_curl_ghd_request.fetch("url")
         @brew_curl_ghd_body_request = @brew_curl_ghd_request.merge(
-          "version" => 1, "resolved_url" => resolved_url, "output" => File.absolute_path(temporary_path.to_s),
+          "version" => 2, "resolved_url" => resolved_url, "output" => File.absolute_path(temporary_path.to_s),
           "size" => @file_size, "mtime" => @last_modified&.httpdate,
         )
       end
@@ -102,10 +174,9 @@ class BrewCurlGhd
 
     def system_command(executable, args: [], env: {}, **options)
       request = @brew_curl_ghd_body_request
-      # Do not mark probes, retries with resume state, custom executables, or
-      # commands carrying stdin. All state is local to this strategy instance.
-      if request && options.fetch(:input, "").to_s.empty? &&
-         executable.to_s == curl_executable.to_s &&
+      # Do not mark probes, retries with resume state or custom executables.
+      # Header stdin remains request-local and is read only by the body shim.
+      if request && executable.to_s == curl_executable.to_s &&
          File.identical?(Utils::Curl.curl_path, File.join(__dir__, "curl-ghd"))
         strings = args.map(&:to_s)
         output = strings.index("--output")
@@ -304,8 +375,8 @@ class BrewCurlGhd
     puts "Homebrew curl 优先项 #{force ? '强制 brewed curl' : (custom ? '已有用户 curl 配置' : '默认')}"
     begin
       ghost_instance.environment
-      version = ghost_version(cli)
-      puts "ghd #{GHD_VERSIONS.include?(version) ? version : '缺失或版本未验证'}"
+      raise GhostInstance::Unavailable, "missing-ghd" unless cli && File.file?(cli) && File.executable?(cli)
+      puts "ghd 已确认可执行；不检查版本"
       puts "Ghost 实例 已确认本用户系统临时目录中的现有 socket；仅连接现有应用。"
     rescue GhostInstance::Unavailable
       puts "Ghost 实例 未确认或不可达；不执行 ghd、不启动应用，下载回退 curl。"
@@ -433,23 +504,17 @@ class BrewCurlGhd
   end
 
   def ghost_cli(state)
-    if state
-      executable(state.lines[2].chomp)
-    else
-      executable(ENV["#{PREFIX}GHD"] || "ghd") || executable("/usr/local/bin/ghd")
-    end
+    # An explicit override must never fall through to the installed host CLI.
+    return executable(ENV["#{PREFIX}GHD"]) if ENV.key?("#{PREFIX}GHD")
+    return executable(state.lines[2].chomp) if state
+
+    executable("ghd") || executable("/usr/local/bin/ghd")
   end
 
   def ghost_instance
     @ghost_instance ||= GhostInstance.new
   end
 
-  def ghost_version(cli)
-    return unless cli
-
-    output, result = Open3.capture2(ghost_instance.environment, cli, "--version", stdin_data: "", err: File::NULL)
-    output[/\Aghd \(Ghost Downloader\) ([0-9.]+)\s*\z/, 1] if result.success?
-  end
 
   def ghost_disk_config
     path = ENV["#{PREFIX}USER_CONFIG"] || File.join(Dir.home, "Library/Application Support/GhostDownloader/UserConfig.json")
@@ -560,10 +625,11 @@ class BrewCurlGhd
   def enable_plan
     state = read_state
     check_repository(state)
-    cli = ghost_cli(nil) || ghost_cli(state)
-    unless GHD_VERSIONS.include?(ghost_version(cli))
-      raise Error, "需要 Ghost Downloader 4.6.4 或 4.6.5 和可执行的 ghd。请在 Ghost 中安装命令行工具，再运行 enable。"
+    cli = ENV.key?("#{PREFIX}GHD") ? ghost_cli(nil) : (ghost_cli(nil) || ghost_cli(state))
+    unless cli && File.file?(cli) && File.executable?(cli)
+      raise Error, "需要可执行的 ghd。请在 Ghost 中安装命令行工具，再运行 enable。"
     end
+    ghost_instance.environment
     raise Error, "找不到下载适配器。请重新安装 brew-curl-ghd。" unless File.executable?(@shim)
 
     original = read_source
