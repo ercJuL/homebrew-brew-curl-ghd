@@ -563,9 +563,9 @@ class CurlGhd
       raise TransferError, "output-busy"
     end
     @claimed = true
-    claim_headers
     lock_identity = identity(lock.stat)
     begin
+      claim_headers
       raise TransferError, "output-changed" unless same_parent? && !occupied?(@output) && !occupied?("#{@output}.ghd")
 
       relay = direct_download || Relay.new(@curl, @curl_options, @url, @fail, @single_session, method(:record), !@header_file.nil?)

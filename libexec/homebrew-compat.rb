@@ -373,13 +373,16 @@ class BrewCurlGhd
     puts "Cask 原地址桥 #{cask_original && cask_original != cask_clean ? '已安装' : '未安装'}"
     puts "当前选择 #{selected ? 'Ghost 适配器' : 'Homebrew 原有 curl 选择'}"
     puts "Homebrew curl 优先项 #{force ? '强制 brewed curl' : (custom ? '已有用户 curl 配置' : '默认')}"
+    if cli && File.file?(cli) && File.executable?(cli)
+      puts "ghd 已确认可执行；不检查版本"
+    else
+      puts "ghd 缺失或不可执行；请安装并启用 ghd，或运行 brew-curl-ghd disable 恢复 Homebrew curl。"
+    end
     begin
       ghost_instance.environment
-      raise GhostInstance::Unavailable, "missing-ghd" unless cli && File.file?(cli) && File.executable?(cli)
-      puts "ghd 已确认可执行；不检查版本"
       puts "Ghost 实例 已确认本用户系统临时目录中的现有 socket；仅连接现有应用。"
-    rescue GhostInstance::Unavailable
-      puts "Ghost 实例 未确认或不可达；不执行 ghd、不启动应用，下载回退 curl。"
+    rescue GhostInstance::Unavailable => error
+      puts "Ghost 实例 现有 socket 未确认或不可达（#{error.message}）。请确认 Ghost Downloader 已在当前用户下运行。"
     end
     disk = ghost_disk_config
     puts "Ghost 磁盘配置 下载时验证 SSL 证书（需重启）#{capability(disk, 'shouldVerifySsl')}"
