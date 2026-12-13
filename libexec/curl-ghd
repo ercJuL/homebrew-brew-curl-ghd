@@ -278,7 +278,10 @@ class CurlGhd
     File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
       return false unless file.stat.file? && file.stat.uid == Process.uid && file.stat.size <= 1_048_576 && (file.stat.mode & 0o022).zero?
 
-      config = JSON.parse(file.read(1_048_577), object_class: UniqueJsonObject)
+      bytes = file.read(1_048_577)
+      return false if bytes.nil? || bytes.bytesize > 1_048_576
+
+      config = JSON.parse(bytes, object_class: UniqueJsonObject)
       return false unless config.is_a?(Hash)
 
       section = config["Network"]
