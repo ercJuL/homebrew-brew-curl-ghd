@@ -373,14 +373,45 @@ def emit(status, headers, payload):
     sys.stdout.buffer.flush()
 
 if mode.startswith("direct-origin"):
-    # Model the origin only: no TLS/network call, destination is never fetched.
+    # No network: honour curl's distinct header FD and body output channel.
+    stdin = sys.stdin.buffer.read()
     with open(os.environ["TEST_DIRECT_ORIGIN"], "a", encoding="utf-8") as log:
-        json.dump({"argv": argv, "stdin": sys.stdin.read()}, log)
+        json.dump({"argv": argv, "stdin": stdin.decode(), "pid": os.getpid()}, log)
         log.write("\n")
     if mode == "direct-origin-fail":
         raise SystemExit(7)
     location = os.environ["TEST_DIRECT_LOCATION"]
-    sys.stdout.write("HTTP/1.1 302 Found\r\nLocation: " + location + "\r\nContent-Length: 0\r\n\r\n")
+    if mode == "direct-origin-http-error":
+        # An error may still carry Location; it must never become a Ghost task.
+        emit("403 Forbidden", ["Location: " + location, "Content-Length: 0"], b"")
+    elif mode in ("direct-origin-stream", "direct-origin-chunked"):
+        # Model curl <8.4: unknown length defeats --max-filesize and the
+        # origin ignores Range. Remain alive after emitting excessive data so
+        # returning promptly proves the adapter stopped/reaped the producer.
+        import signal, time
+        state = {"pid": os.getpid(), "written": 0, "closed": False}
+        def stopped(*_):
+            raise SystemExit(143)
+        signal.signal(signal.SIGTERM, stopped)
+        try:
+            extra = ["Transfer-Encoding: chunked"] if mode.endswith("chunked") else []
+            emit("307 Temporary Redirect", ["Location: " + location] + extra, b"")
+            fd = os.open(target, os.O_WRONLY) if target and target != "-" else 1
+            while True:
+                state["written"] += os.write(fd, b"x" * 4096)
+                time.sleep(0.01)
+        except BrokenPipeError:
+            state["closed"] = True
+        finally:
+            with open(os.environ["TEST_DIRECT_STATE"], "w", encoding="utf-8") as log:
+                json.dump(state, log)
+    else:
+        emit("307 Temporary Redirect" if "--head" not in argv else "302 Found",
+             ["Location: " + location, "Content-Length: 0"], b"")
+    raise SystemExit(0)
+if mode == "cask-native-headers":
+    emit("200 OK", ["Content-Length: %d" % size,
+                    'Content-Disposition: attachment; filename="native-get-name.dmg"'], body)
     raise SystemExit(0)
 if mode == "error":
     raise SystemExit(7)
@@ -751,7 +782,7 @@ reset() {
         TEST_GHD_PARTIAL_NAME TEST_CURL_EXIT TEST_GHD_INODE \
         TEST_GHD_SIDE_FILE TEST_GHD_DIRECT_BODY TEST_GHD_DIRECT_MTIME \
         HOMEBREW_BREW_CURL_GHD_CASK_REQUEST
-  unset TEST_DIRECT_ORIGIN TEST_DIRECT_LOCATION TEST_CURL_MODE_DUMMY
+  unset TEST_DIRECT_ORIGIN TEST_DIRECT_LOCATION TEST_CURL_MODE_DUMMY TEST_DIRECT_STATE
   export TEST_GHD_VERSION="4.6.4" TEST_CURL_BODY="0123456789ab" \
          TEST_CURL_ETAG='"0123456789abcdef"' TEST_CURL_MTIME="Wed, 01 Jan 2020 00:00:00 GMT"
 }
@@ -862,7 +893,7 @@ run_shim_bounded() {
   "$shim" --disable --cookie /dev/null --globoff --user-agent "curl/8.7.1" \
           --header "Accept-Language: en" --fail --progress-bar --silent \
           --remote-time --output "$output" --location "$@" "$url" \
-          >"$fixture/log/stdout" 2>"$fixture/log/stderr" &
+          <&0 >"$fixture/log/stdout" 2>"$fixture/log/stderr" &
   local child=$!
   local waited=0
   while kill -0 "$child" 2>/dev/null; do
@@ -1403,7 +1434,7 @@ rows = [json.loads(line) for line in open(sys.argv[1])]
 assert len(rows) == 1, rows
 argv, stdin = rows[0]["argv"], rows[0]["stdin"]
 assert argv[argv.index("--url") + 1] == sys.argv[3]
-assert "--location" not in argv and "--retry" not in argv and "--range" not in argv
+assert "--location" not in argv and "--retry" not in argv
 assert argv[argv.index("--header") + 1] == "@-"
 expected = "Accept-Language: en\n" + open(sys.argv[4], "rb").read().decode() + "User-Agent: curl/8.7.1\n"
 assert stdin == expected, repr(stdin)
@@ -1412,8 +1443,9 @@ assert argv[argv.index("--max-time") + 1] == "30"
 if sys.argv[2] == "ghcr":
     assert "--head" not in argv
     assert argv[argv.index("--max-filesize") + 1] == "1"
-    assert argv[argv.index("--output") + 1] == "/dev/null"
-    assert argv[argv.index("--dump-header") + 1] == "-"
+    assert argv[argv.index("--range") + 1] == "0-0"
+    assert argv[argv.index("--output") + 1] == "-"
+    assert argv[argv.index("--dump-header") + 1].startswith("/dev/fd/")
 else:
     assert "--head" in argv and "--max-filesize" not in argv
 PY
@@ -1424,6 +1456,75 @@ PY
     check "GHCR direct: published digest matches the blob URL" '[ "$(sha256_of "$fixture/out/protected.bin")" = "$expected_digest" ]'
   fi
 done
+
+# The GHCR discovery request must bound the body itself. A fake producer that
+# ignores Range, omits Content-Length and keeps writing far more than one byte
+# proves that the adapter stops reading and reaps the child instead of relying
+# on curl's --max-filesize interpretation.
+for stream_mode in direct-origin-stream direct-origin-chunked; do
+  reset
+  export TEST_GHD_ADD_MODE=direct TEST_CURL_MODE="$stream_mode"
+  export TEST_DIRECT_ORIGIN="$fixture/log/direct-${stream_mode}.jsonl"
+  export TEST_DIRECT_STATE="$fixture/log/direct-${stream_mode}.state"
+  export TEST_DIRECT_LOCATION='https://cdn.example.test/blob.bin?X-Amz-Signature=syntheticStream'
+  : >"$TEST_DIRECT_ORIGIN"; rm -f "$TEST_DIRECT_STATE"
+  run_shim_bounded 15 "$fixture/out/stream.bin" \
+    "https://ghcr.io/v2/homebrew/core/synthetic/blobs/sha256:$(printf '%s' "$TEST_CURL_BODY" | shasum -a 256 | awk '{print $1}')" \
+    --header '@-' <"$origin_headers"
+  check "GHCR $stream_mode: adapter returned within the time limit" \
+        '[ "$bounded_status" = returned ]'
+  check "GHCR $stream_mode: oversized body fails with no task, output or relay" \
+        '[ "$status" -ne 0 ] && [ "$(reason)" = "direct-origin-body" ] && [ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 1 ] && [ ! -e "$fixture/out/stream.bin" ] && [ ! -s "$TEST_GHD_HTTP" ]'
+  if python3 - "$TEST_DIRECT_ORIGIN" "$TEST_DIRECT_STATE" <<'PY'
+import json, os, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+assert len(rows) == 1, rows
+argv, pid = rows[0]["argv"], rows[0]["pid"]
+assert argv[argv.index("--range") + 1] == "0-0", argv
+assert argv[argv.index("--max-filesize") + 1] == "1", argv
+assert argv[argv.index("--output") + 1] == "-", argv
+assert argv[argv.index("--dump-header") + 1].startswith("/dev/fd/"), argv
+state = json.load(open(sys.argv[2], encoding="utf-8"))
+assert 0 <= state["written"] <= 1_048_576, state
+try:
+    os.kill(state["pid"], 0)
+except ProcessLookupError:
+    pass
+else:
+    raise AssertionError(f"origin producer {state['pid']} still alive")
+PY
+  then ok "GHCR $stream_mode: ignored Range, rejected excessive body and reaped the producer"
+  else bad "GHCR $stream_mode: body limit or producer cleanup broken"
+  fi
+  check "GHCR $stream_mode: no synthetic header value was logged" \
+        '! grep -q "syntheticOrigin\|syntheticStream" "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr" 2>/dev/null'
+done
+
+# A normal 307 from the GHCR origin must still hand the signed destination to
+# Ghost; the bounded GET is not a general failure of the direct path.
+reset
+export TEST_GHD_ADD_MODE=direct TEST_CURL_MODE=direct-origin
+export TEST_DIRECT_ORIGIN="$fixture/log/direct-307.jsonl"
+export TEST_DIRECT_LOCATION='https://cdn.example.test/blob.bin?X-Amz-Signature=synthetic307'
+: >"$TEST_DIRECT_ORIGIN"
+resolved_digest=$(printf '%s' "$TEST_CURL_BODY" | shasum -a 256 | awk '{print $1}')
+run_shim "$fixture/out/307.bin" "https://ghcr.io/v2/homebrew/core/synthetic/blobs/sha256:$resolved_digest" --header '@-' <"$origin_headers"
+check "GHCR normal 307: one add and wait pass the signed location" \
+      '[ "$status" -eq 0 ] && [ "$(add_count)" -eq 1 ] && [ "$(wait_count)" -eq 1 ] && [ "$(add_url 0)" = "$TEST_DIRECT_LOCATION" ]'
+check "GHCR normal 307: bytes, name and digest survive" \
+      '[ "$(cat "$fixture/out/307.bin")" = "$TEST_CURL_BODY" ] && [ "$(add_arg 0 --name)" = "307.bin" ] && [ "$(sha256_of "$fixture/out/307.bin")" = "$resolved_digest" ]'
+
+# An HTTP error with a Location header must not be followed or handed to Ghost.
+reset
+export TEST_CURL_MODE=direct-origin-http-error
+export TEST_DIRECT_ORIGIN="$fixture/log/direct-http-error.jsonl"
+export TEST_DIRECT_LOCATION='https://cdn.example.test/blob.bin?X-Amz-Signature=syntheticError'
+: >"$TEST_DIRECT_ORIGIN"
+run_shim "$fixture/out/error.bin" 'https://ghcr.io/v2/homebrew/core/synthetic/blobs/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' --header '@-' <"$origin_headers"
+check "GHCR origin HTTP error: no task, output or native retry" \
+      '[ "$status" -ne 0 ] && [ "$(reason)" = "direct-origin-response" ] && [ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 1 ] && [ ! -e "$fixture/out/error.bin" ]'
+check "GHCR origin HTTP error: the signed destination never reaches Ghost or logs" \
+      '! grep -q "syntheticError\|syntheticOrigin" "$TEST_GHD_CALLS" "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr" 2>/dev/null'
 
 # ===========================================================================
 # 3. add / wait failures and malformed JSON return nonzero and never start a
@@ -1488,8 +1589,59 @@ rm -f "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr"
 run_shim "$fixture/out/dump.bin" "$dump_url"
 check "the same signed URL and path succeed on the next attempt" \
   '[ "$status" -eq 0 ] && [ "$(add_count)" -eq 1 ] && [ "$(add_url 0)" = "$dump_url" ] && [ "$(cat "$fixture/out/dump.bin")" = "$TEST_CURL_BODY" ]'
+
 check "the retry used the same path with one task and no curl" \
   '[ "$(add_arg 0 --folder)" = "$fixture/out" ] && [ "$(add_arg 0 --name)" = "dump.bin" ] && [ "$(curl_events)" -eq 0 ]'
+check "the successful retry leaves no leftover adapter lock" \
+      '! ls "$fixture/out"/.brew-curl-ghd-*.lock >/dev/null 2>&1'
+check "the rejected attempt left no adapter lock or partial payload" \
+      '! ls "$fixture/out"/.brew-curl-ghd-*.lock >/dev/null 2>&1 && [ ! -e "$fixture/out/dump.bin.incomplete" ]'
+
+# Credential isolation: the origin sees the caller's header exactly once through
+# stdin, while Ghost never receives it and no diagnostic repeats it.
+reset
+export TEST_GHD_ADD_MODE=direct TEST_CURL_MODE=direct-origin
+export TEST_DIRECT_ORIGIN="$fixture/log/direct-credential.jsonl"
+export TEST_DIRECT_LOCATION='https://cdn.example.test/blob.bin?X-Amz-Signature=syntheticCred'
+: >"$TEST_DIRECT_ORIGIN"
+cred_headers="$fixture/log/origin-credential.headers"
+printf 'Authorization: Bearer syntheticOriginToken\r\nX-Request-Id: syntheticRequestId\r\n' >"$cred_headers"
+cred_url='https://origin.example.test/credential.bin?download=1'
+run_shim "$fixture/out/credential.bin" "$cred_url" --header '@-' <"$cred_headers"
+check "credential isolation: one origin request carries the caller header via stdin" \
+      '[ "$status" -eq 0 ] && [ "$(add_count)" -eq 1 ] && [ "$(add_url 0)" = "$TEST_DIRECT_LOCATION" ]'
+if python3 - "$TEST_GHD_CALLS" "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr" <<'PY'
+import os, sys
+calls, backend, stdout, stderr = sys.argv[1:5]
+for label, path in (("ghost calls", calls), ("backend log", backend),
+                    ("stdout", stdout), ("stderr", stderr)):
+    if not os.path.isfile(path):
+        raise SystemExit(f"missing observable file: {label}={path}")
+    content = open(path, encoding="utf-8", errors="replace").read()
+    for forbidden in ("syntheticOriginToken", "syntheticRequestId"):
+        if forbidden in content:
+            raise SystemExit(f"{forbidden} reached the {label}")
+    if path != calls and "syntheticCred" in content:
+        raise SystemExit(f"the signed destination reached the {label}")
+# The signed CDN location is the intended Ghost target and is asserted above;
+# it must be present, while the two origin-only values never appear.
+if "syntheticCred" not in open(calls, encoding="utf-8", errors="replace").read():
+    raise SystemExit("the signed destination is missing from the Ghost call log")
+PY
+then ok "credential isolation: Ghost gets the signed URL but no origin credential or request id"
+else bad "credential isolation: origin values leaked or signed destination is missing"
+fi
+if python3 - "$TEST_DIRECT_ORIGIN" "$cred_headers" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+assert len(rows) == 1, rows
+stdin = rows[0]["stdin"]
+expected = "Accept-Language: en\n" + open(sys.argv[2], "rb").read().decode() + "User-Agent: curl/8.7.1\n"
+assert stdin == expected, repr(stdin)
+PY
+then ok "credential isolation: the origin received exactly the declared header bytes once"
+else bad "credential isolation: origin stdin was altered, repeated or missing"
+fi
 
 
 
@@ -2092,10 +2244,31 @@ check "cask direct: a task that wrote nothing exits nonzero" '[ "$status" -ne 0 
 check "cask direct: a task that wrote nothing never starts a second download" \
       '[ "$(curl_events)" -eq 0 ]'
 
+
 # ===========================================================================
 # 8. The Homebrew bridge derives the direct request from the cask body only.
 #    A synthetic cask supplies both the declared and a different resolved URL.
 # ===========================================================================
+# Exercise the real loader with synthetic native executables for both overrides.
+mkdir -p "$fixture/selection-config"
+printf '%s\n' "$fixture/brew" "$shim" "$fixture/bin/ghd" >"$fixture/selection-config/brew-curl-ghd.conf"
+select_cask_curl() {
+  local HOMEBREW_USER_CONFIG_HOME="$fixture/selection-config"
+  local HOMEBREW_REPOSITORY="$fixture/brew"
+  local HOMEBREW_SELECTED_TOOL="$fixture/bin/curl" HOMEBREW_SELECTED_TOOL_VERSION=8.7.1
+  local HOMEBREW_FORCE_BREWED_CURL= HOMEBREW_CURL_PATH=
+  case "$1" in
+    force) HOMEBREW_FORCE_BREWED_CURL=1 ;;
+    path) HOMEBREW_CURL_PATH="$fixture/bin/curl" ;;
+  esac
+  source "$repo/libexec/curl-loader.sh"
+  printf '%s' "$HOMEBREW_SELECTED_TOOL"
+}
+export TEST_CASK_SELECTED_SHIM="$(select_cask_curl shim)"
+export TEST_CASK_SELECTED_FORCE="$(select_cask_curl force)"
+export TEST_CASK_SELECTED_PATH="$(select_cask_curl path)"
+check "Cask loader selects the shim by default and native curl for both overrides" \
+      '[ "$TEST_CASK_SELECTED_SHIM" = "$shim" ] && [ "$TEST_CASK_SELECTED_FORCE" = "$fixture/bin/curl" ] && [ "$TEST_CASK_SELECTED_PATH" = "$fixture/bin/curl" ]'
 cat >"$fixture/bridge-harness.rb" <<'RUBY'
 require "json"
 require "tmpdir"
@@ -2240,6 +2413,70 @@ run_case("bridge ignores resume state", benign, cdn, expected: false,
 run_case("bridge preserves stdin bytes", benign, cdn, expected: true, input: "payload\x00\r\n")
 run_case("bridge ignores an existing output", benign, cdn, expected: false, existing: true)
 run_case("bridge rejects plain HTTP", "http://downloads.example.test/a.dmg", cdn, expected: false)
+
+# Model Homebrew's naming boundary: only the GET response contains the name.
+# Execute the isolated native curl producer when the original strategy asks for
+# response headers, then derive the cache name from the actual header file.
+class CurlDownloadStrategy
+  def use_download_headers?
+    true
+  end
+
+  def native_cache_name(url, executable)
+    headers = temporary_path + ".headers"
+    command = [executable, "--output", temporary_path, "--location", url]
+    command += ["--dump-header", headers] if use_download_headers?
+    ok = system({ "TEST_CURL_MODE" => "cask-native-headers" }, *command)
+    raise "synthetic native curl failed" unless ok
+    File.exist?(headers) ? File.read(headers)[/filename="([^"]+)"/, 1] : nil
+  end
+end
+
+%w[SHIM FORCE PATH].each do |choice|
+  ENV["TEST_CURL_PATH"] = ENV.fetch("TEST_CASK_SELECTED_#{choice}")
+  shim_selected = choice == "SHIM"
+  Dir.mktmpdir("selection-", ENV.fetch("TEST_PRIVATE_HOME")) do |directory|
+    path = File.join(directory, "target.incomplete")
+    signed = "https://downloads.example.test/app.dmg?X-Amz-Signature=syntheticNative"
+    download = Cask::Download.new
+    download.fake_checksum = "a" * 64
+    download.fake_strategy = CurlDownloadStrategy.new(path)
+    download.fake_cask = Struct.new(:url).new(FakeUrl.new(signed, {}))
+    selected = download.downloader
+    emit("Cask #{choice}: signed naming follows the selected curl",
+         selected.use_download_headers? == !shim_selected)
+    if shim_selected
+      emit("Cask SHIM: signed strategy retains direct metadata", selected.is_a?(BrewCurlGhd::CaskStrategy))
+      # An already extended strategy must also respect a later native choice.
+      ENV["TEST_CURL_PATH"] = ENV.fetch("TEST_CASK_SELECTED_PATH")
+      emit("Cask cached strategy: native selection restores response-header naming", selected.use_download_headers?)
+      ENV["TEST_CURL_PATH"] = ENV.fetch("TEST_CASK_SELECTED_SHIM")
+    else
+      emit("Cask #{choice}: GET-only Content-Disposition determines the native cache name",
+           selected.native_cache_name(signed, ENV.fetch("TEST_CURL_PATH")) == "native-get-name.dmg" &&
+           File.read(path) == ENV.fetch("TEST_CURL_BODY"))
+    end
+    # A fresh Cask download checks rejection before any native command or Ghost add.
+    download = Cask::Download.new
+    download.fake_checksum = "a" * 64
+    download.fake_strategy = CurlDownloadStrategy.new(path)
+    once = "https://origin.example.test/once.dmg?one_time=true"
+    download.fake_cask = Struct.new(:url).new(FakeUrl.new(once, {}))
+    rejected = false
+    begin
+      selected = download.downloader
+      selected.send(:_fetch, url: once, resolved_url: once, timeout: 1)
+      emit("Cask #{choice}: native one-use request keeps its URL, stdin and unmarked command",
+           !shim_selected && selected.calls.length == 1 &&
+           selected.calls[0][1].last == once && selected.calls[0][3][:input] == "" &&
+           !selected.calls[0][2].key?("HOMEBREW_BREW_CURL_GHD_CASK_REQUEST"))
+    rescue BrewCurlGhd::Error => e
+      rejected = e.message.start_with?("direct-one-use:")
+    end
+    emit("Cask #{choice}: one-use rejection follows the selected curl", rejected == shim_selected)
+  end
+end
+ENV.delete("TEST_CURL_PATH")
 
 RUBY
 

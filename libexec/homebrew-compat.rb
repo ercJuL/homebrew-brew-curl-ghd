@@ -113,9 +113,16 @@ class BrewCurlGhd
       end
     end
   end
+
+  def self.shim_selected?
+    File.identical?(Utils::Curl.curl_path, File.join(__dir__, "curl-ghd"))
+  rescue SystemCallError, IOError
+    false
+  end
   # Prepended only to Cask::Download by the reversible installation block.
   module CaskRequest
     def downloader
+      return super unless BrewCurlGhd.shim_selected?
       unless instance_variable_defined?(:@brew_curl_ghd_public_request)
         declared = cask.url
         if declared && DirectRequest.one_use?(declared.to_s)
@@ -145,7 +152,7 @@ class BrewCurlGhd
     # This changes no GET metadata into fabricated response headers. Explicit
     # --dump-header callers still reach the shim and fail when unsupported.
     def use_download_headers?
-      return false if @brew_curl_ghd_request && DirectRequest.signed?(@brew_curl_ghd_request.fetch("url"))
+      return false if BrewCurlGhd.shim_selected? && @brew_curl_ghd_request && DirectRequest.signed?(@brew_curl_ghd_request.fetch("url"))
 
       super
     end
@@ -171,7 +178,7 @@ class BrewCurlGhd
       # Do not mark probes, retries with resume state or custom executables.
       # Header stdin remains request-local and is read only by the body shim.
       if request && executable.to_s == curl_executable.to_s &&
-         File.identical?(Utils::Curl.curl_path, File.join(__dir__, "curl-ghd"))
+         BrewCurlGhd.shim_selected?
         strings = args.map(&:to_s)
         output = strings.index("--output")
         if output && strings.count("--output") == 1 && strings[output + 1] &&

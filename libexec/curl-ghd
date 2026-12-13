@@ -31,6 +31,7 @@ class CurlGhd
   FLAGS = %w[--globoff -g --fail -f --silent -s --show-error -S --progress-bar --no-progress-meter].freeze
   BLOB_PATH = %r{\A/v2/homebrew/core/(?:[a-z0-9][a-z0-9+._-]*/)+blobs/sha256:([0-9a-f]{64})\z}
   HEADER_DUMP_LIMIT = 1_048_576
+  GHCR_BODY_LIMIT = 1
 
   class UniqueJsonObject < Hash
     def []=(key, value)
@@ -229,26 +230,41 @@ class CurlGhd
     # used there. Never contact the signed destination here.
     args = [@curl, "--disable", "--silent", "--suppress-connect-headers",
             "--proto", "=https", "--max-redirs", "0", "--max-time", "30", "--header", "@-", "--url", upstream]
+    header_reader = header_writer = nil
     if ghcr_blob
-      args += ["--max-filesize", "1", "--dump-header", "-", "--output", File::NULL]
+      header_reader, header_writer = IO.pipe
+      args += ["--range", "0-0", "--max-filesize", GHCR_BODY_LIMIT.to_s,
+               "--dump-header", "/dev/fd/#{header_writer.fileno}", "--output", "-"]
     else
       args.insert(2, "--head")
     end
     bytes = nil
     status = nil
-    Open3.popen2(*args, err: File::NULL) do |input, output, waiter|
-      begin
-        Timeout.timeout(35) do
-          input.binmode.write(header_bytes)
-          input.close
-          bytes = output.read(BrewCurlGhd::DirectRequest::LIMIT + 1) || ""
-          raise TransferError, "direct-origin-headers" if bytes.empty? || bytes.bytesize > BrewCurlGhd::DirectRequest::LIMIT
+    options = { err: File::NULL }
+    options[header_writer.fileno] = header_writer if ghcr_blob
+    begin
+      Open3.popen2(*args, options) do |input, output, waiter|
+        begin
+          header_writer&.close
+          Timeout.timeout(35) do
+            input.binmode.write(header_bytes)
+            input.close
+            bytes = if ghcr_blob
+              bounded_origin_headers(header_reader, output)
+            else
+              output.read(BrewCurlGhd::DirectRequest::LIMIT + 1) || ""
+            end
+            raise TransferError, "direct-origin-headers" if bytes.empty? || bytes.bytesize > BrewCurlGhd::DirectRequest::LIMIT
 
-          status = waiter.value
+            status = waiter.value
+          end
+        ensure
+          reap(waiter.pid) if waiter.alive?
         end
-      ensure
-        reap(waiter.pid) if waiter.alive?
       end
+    ensure
+      header_reader&.close unless header_reader&.closed?
+      header_writer&.close unless header_writer&.closed?
     end
     raise TransferError, ghcr_blob ? "direct-origin-get" : "direct-origin-head" unless status.success?
 
@@ -271,6 +287,31 @@ class CurlGhd
   rescue SystemCallError, IOError, Timeout::Error
     raise TransferError, ghcr_blob ? "direct-origin-get" : "direct-origin-head"
   end
+  # Read headers and body independently: older curl versions only apply
+  # --max-filesize to known lengths. A server may also ignore Range entirely.
+  def bounded_origin_headers(headers, body)
+    bytes = +"".b
+    body_size = 0
+    streams = [headers, body]
+    until streams.empty?
+      IO.select(streams).first.each do |stream|
+        limit = stream == body ? GHCR_BODY_LIMIT + 1 - body_size : 16_384
+        chunk = stream.read_nonblock(limit, exception: false)
+        next if chunk == :wait_readable
+        if chunk.nil?
+          streams.delete(stream)
+        elsif stream == body
+          body_size += chunk.bytesize
+          raise TransferError, "direct-origin-body" if body_size > GHCR_BODY_LIMIT
+        else
+          bytes << chunk
+          raise TransferError, "direct-origin-headers" if bytes.bytesize > BrewCurlGhd::DirectRequest::LIMIT
+        end
+      end
+    end
+    bytes
+  end
+
   def public_preset?(headers, protected_request = false)
     path = File.join(Etc.getpwuid(Process.uid).dir, "Library/Application Support/GhostDownloader/UserConfig.json")
     return false unless File.exist?(path) || File.symlink?(path)
