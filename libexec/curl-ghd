@@ -42,7 +42,7 @@ class CurlGhd
   def initialize(args)
     # Consume the per-child bridge value so it never reaches native curl or ghd.
     @cask_request_json = ENV.delete("#{PREFIX}CASK_REQUEST")
-    @public_headers = []
+    @header_arguments = {}
     @public_options = true
     @original = args
     @curl = ENV.fetch("#{PREFIX}REAL_CURL", "/usr/bin/curl")
@@ -60,6 +60,7 @@ class CurlGhd
     begin
       parse
       download
+      record("transport=#{@direct_transport}") if @direct_transport
       record("backend=ghd outcome=published")
       return 0
     rescue TransferError => e
@@ -89,7 +90,7 @@ class CurlGhd
   def direct_required?
     @digest || BrewCurlGhd::DirectRequest.signed?(@url) ||
       BrewCurlGhd::DirectRequest.one_use?(@url) ||
-      BrewCurlGhd::DirectRequest.protected_headers?(@public_headers)
+      BrewCurlGhd::DirectRequest.protected_headers?(@header_values || @header_arguments.values)
   end
 
   def cask_request
@@ -111,15 +112,13 @@ class CurlGhd
 
   def direct_download
     request = cask_request
-    public_cask = request && BrewCurlGhd::PublicRequest.url?(request["url"]) &&
-      BrewCurlGhd::PublicRequest.headers(request["headers"].map { |key, value| "#{key}: #{value}" }) &&
-      !BrewCurlGhd::DirectRequest.protected_headers?(@public_headers) && !@digest
-    protected_request = (!public_cask && direct_required?) || (request &&
+    protected_request = direct_required? || (request &&
       (BrewCurlGhd::DirectRequest.signed?(request["url"]) ||
        BrewCurlGhd::DirectRequest.protected_headers?(request["headers"].map { |key, value| "#{key}: #{value}" })))
     return unless protected_request || request
-    return if !protected_request && !BrewCurlGhd::PublicRequest.headers(@public_headers)
-    # Commit before consuming @- or contacting an origin. No fallback can replay it.
+    return if !protected_request && (!BrewCurlGhd::PublicRequest.url?(request["url"]) ||
+      !BrewCurlGhd::PublicRequest.headers(request["headers"].map { |key, value| "#{key}: #{value}" }) ||
+      !BrewCurlGhd::PublicRequest.headers(@header_values))
     return if !protected_request && (@header_value || @redirect_policy || @single_session ||
                                     !ENV["HOMEBREW_NO_INSECURE_REDIRECT"].to_s.empty?)
     @direct = true
@@ -130,7 +129,8 @@ class CurlGhd
     raise TransferError, "direct-one-use" if BrewCurlGhd::DirectRequest.one_use?(@url) ||
                                                 (request && BrewCurlGhd::DirectRequest.one_use?(request["url"]))
 
-    headers = read_direct_headers
+    headers = BrewCurlGhd::DirectRequest.headers(@header_values) || raise(TransferError, "direct-header-semantics")
+    headers["user-agent"] = @user_agent if @user_agent && !headers.key?("user-agent")
     raise TransferError, "direct-proxy-header" if headers.keys.any? { |key| key.start_with?("proxy-") }
     raise TransferError, "direct-session-headers" if headers.keys.any? { |key| key == "cookie" || key == "range" || key.start_with?("if-") || %w[host content-length transfer-encoding connection upgrade].include?(key) }
 
@@ -145,16 +145,16 @@ class CurlGhd
       end
       raise TransferError, "direct-resolved-headers" unless public_headers
 
-      record("transport=resolved-url")
+      transport = "resolved-url"
     elsif public_headers
       upstream = request["url"] if request
-      record("transport=original-url")
+      transport = "original-url"
     else
       raise TransferError, "direct-signed-auth" if BrewCurlGhd::DirectRequest.signed?(upstream)
 
-      upstream = resolve_direct_location(upstream, headers, ghcr_blob: @digest)
+      upstream = resolve_direct_location(upstream, origin_header_bytes, ghcr_blob: @digest)
       public_headers = {} # Drop ALL caller fields before crossing the origin.
-      record("transport=resolved-url")
+      transport = "resolved-url"
     end
     raise TransferError, "direct-one-use" if BrewCurlGhd::DirectRequest.one_use?(upstream)
 
@@ -168,6 +168,7 @@ class CurlGhd
     end
 
     mtime = Time.httpdate(request["mtime"]) if request && request["mtime"].is_a?(String)
+    @direct_transport = transport
     PublicDownload.new(upstream, public_headers, request && request["size"], mtime)
   rescue ArgumentError
     raise TransferError, "direct-metadata"
@@ -177,34 +178,52 @@ class CurlGhd
     first, second = URI.parse(left), URI.parse(right)
     [first.scheme, first.host.downcase, first.port] == [second.scheme, second.host.downcase, second.port]
   end
-  def read_direct_headers
-    values = @public_headers.flat_map do |value|
+  def snapshot_headers
+    # Only called after the output claim. Keep the original bytes for curl and
+    # use a separate view of the fields to decide whether direct is required.
+    @header_sources = {}
+    files = {}
+    stdin_read = false
+    @header_values = @header_arguments.flat_map do |index, value|
       next [value] unless value.start_with?("@")
 
       bytes = if value == "@-"
-        raise TransferError, "direct-header-stdin" if @stdin_headers_read
+        next [] if stdin_read
 
-        @stdin_headers_read = true
-        STDIN.read(BrewCurlGhd::DirectRequest::LIMIT + 1)
+        stdin_read = true
+        STDIN.binmode.read(BrewCurlGhd::DirectRequest::LIMIT + 1) || ""
       else
-        File.open(value[1..-1], File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+        files[value] ||= File.open(value[1..-1], File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
           raise TransferError, "direct-header-file" unless file.stat.file? && file.stat.size <= BrewCurlGhd::DirectRequest::LIMIT
 
-          file.read(BrewCurlGhd::DirectRequest::LIMIT + 1)
+          file.binmode.read(BrewCurlGhd::DirectRequest::LIMIT + 1) || ""
         end
       end
       raise TransferError, "direct-header-size" if bytes.bytesize > BrewCurlGhd::DirectRequest::LIMIT
 
+      @header_sources[index] = bytes
       bytes.split(/\r?\n/).reject(&:empty?)
     end
-    headers = BrewCurlGhd::DirectRequest.headers(values) || raise(TransferError, "direct-header-semantics")
-    headers["user-agent"] = @user_agent if @user_agent && !headers.key?("user-agent")
-    headers
   rescue SystemCallError, IOError, ArgumentError
     raise TransferError, "direct-header-file"
   end
 
-  def resolve_direct_location(upstream, headers, ghcr_blob: false)
+  def origin_header_bytes
+    bytes = +"".b
+    @header_arguments.each do |index, value|
+      block = value.start_with?("@") ? @header_sources[index] : value.b
+      next if block.nil? || block.empty?
+
+      bytes << block
+      bytes << "\n" unless block.end_with?("\n")
+    end
+    if @user_agent && @header_values.none? { |value| value.b.match?(/\Auser-agent:/i) }
+      bytes << "User-Agent: #{@user_agent}\n".b
+    end
+    bytes
+  end
+
+  def resolve_direct_location(upstream, header_bytes, ghcr_blob: false)
     # One origin-only request; never follow redirects or retry. GHCR's HEAD
     # does not disclose its CDN, so only a bounded GET of the unsigned blob is
     # used there. Never contact the signed destination here.
@@ -220,10 +239,10 @@ class CurlGhd
     Open3.popen2(*args, err: File::NULL) do |input, output, waiter|
       begin
         Timeout.timeout(35) do
-          input.write(headers.map { |key, value| "#{key}: #{value}\n" }.join)
+          input.binmode.write(header_bytes)
           input.close
-          bytes = output.read(BrewCurlGhd::DirectRequest::LIMIT + 1)
-          raise TransferError, "direct-origin-headers" if bytes.bytesize > BrewCurlGhd::DirectRequest::LIMIT
+          bytes = output.read(BrewCurlGhd::DirectRequest::LIMIT + 1) || ""
+          raise TransferError, "direct-origin-headers" if bytes.empty? || bytes.bytesize > BrewCurlGhd::DirectRequest::LIMIT
 
           status = waiter.value
         end
@@ -464,7 +483,6 @@ class CurlGhd
         @header_value = value
       when "--user-agent", "-A", "--header", "-H", "--cookie", "-b", "--cookie-jar", "-c"
         value = args.shift || raise(Fallback, "missing-value")
-        # curl itself reads @files and @- and preserves duplicate header order.
         # Newlines inside individual argv headers are not normal HTTP fields.
         raise Fallback, "invalid-value" if value.match?(/[\x00\r\n]/)
         raise Fallback, "cookie-jar-stdout" if %w[--cookie-jar -c].include?(option) && value == "-"
@@ -474,7 +492,7 @@ class CurlGhd
                                    (value.start_with?("@") || value.match?(/\A(?:Cookie|Range|If-[^:;]+)[:;]/i)))
         collect_side_input(option, value)
         case option
-        when "--header", "-H" then @public_headers << value
+        when "--header", "-H" then @header_arguments[@curl_options.length + 1] = value
         when "--user-agent", "-A" then @user_agent = value
         when "--cookie", "-b" then @public_options = false unless value == File::NULL
         else @public_options = false
@@ -568,7 +586,11 @@ class CurlGhd
       claim_headers
       raise TransferError, "output-changed" unless same_parent? && !occupied?(@output) && !occupied?("#{@output}.ghd")
 
-      relay = direct_download || Relay.new(@curl, @curl_options, @url, @fail, @single_session, method(:record), !@header_file.nil?)
+      snapshot_headers
+      @protected_route = direct_required?
+      @direct = true if @protected_route
+      relay = direct_download || Relay.new(@curl, @curl_options, @url, @fail, @single_session, method(:record),
+                                           !@header_file.nil?, @header_sources)
       relay.start
       # Origin I/O may already have changed a cookie jar. Every failure from
       # here on is final, including an add error or a malformed add response.
@@ -712,9 +734,10 @@ class CurlGhd
     Response = Struct.new(:code, :length, :range, :etag, :mtime)
     Link = Struct.new(:body, :waiter)
     attr_reader :url, :size, :mtime, :response_headers
-    def initialize(curl, options, upstream, fail_http, single_session, log, header_dump = false)
+    def initialize(curl, options, upstream, fail_http, single_session, log, header_dump, header_sources)
       @command = [curl, "--disable", *options, "--no-buffer", "--suppress-connect-headers", "--proto", "=http,https"]
       @command << "--include" unless header_dump
+      @header_sources = header_sources.transform_keys { |index| index + 2 }
       @upstream = upstream
       @fail_http = fail_http
       @stream = single_session
@@ -807,7 +830,7 @@ class CurlGhd
 
     def start_stream(source = nil, response = nil)
       @stream = true
-      @source = source || open_source(nil, STDIN)
+      @source = source || open_source
       @metadata = response || read_response(@header_dump ? @header_rd : @source.body, waiter: @source.waiter)
       @size = @metadata.length
       @mtime = @metadata.mtime
@@ -876,12 +899,23 @@ class CurlGhd
       start_stream unless @validator && @size > 1
     end
 
-    def open_source(range = nil, input = File::NULL)
+    def open_source(range = nil)
+      header_pipes = []
       body, writer = IO.pipe
       args = @command.dup
       args.concat(["--range", range]) if range
       args.concat(["--header", "If-Range: #{@validator}"]) if range && @validator
-      spawn_options = { in: input, out: writer, err: File::NULL }
+      spawn_options = { in: File::NULL, out: writer, err: File::NULL }
+      @header_sources.each do |index, bytes|
+        reader, input_writer = IO.pipe
+        header_pipes << [reader, input_writer, bytes]
+        if args[index] == "@-"
+          spawn_options[:in] = reader
+        else
+          args[index] = "@/dev/fd/#{reader.fileno}"
+          spawn_options[reader.fileno] = reader
+        end
+      end
       if @header_dump
         @header_rd, @header_wr = IO.pipe
         @header_rd.binmode
@@ -893,6 +927,19 @@ class CurlGhd
         raise TransferError, "relay-stopped" if @stopping
 
         pid = Process.spawn(*args, spawn_options)
+        header_pipes.each do |reader, input_writer, bytes|
+          reader.close
+          Thread.new(input_writer, bytes) do |pipe, data|
+            begin
+              pipe.binmode.write(data)
+            rescue Errno::EPIPE
+              # Native curl may exit before reading any headers.
+            ensure
+              pipe.close
+            end
+          end
+        end
+        header_pipes.clear
         @header_wr&.close if @header_dump
         link = Link.new(body, Process.detach(pid))
         body.binmode
@@ -905,6 +952,10 @@ class CurlGhd
       raise
     ensure
       writer&.close
+      header_pipes.each do |reader, input_writer, _bytes|
+        reader.close unless reader.closed?
+        input_writer.close unless input_writer.closed?
+      end
     end
 
     def close_source(link)

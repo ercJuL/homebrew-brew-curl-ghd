@@ -76,7 +76,7 @@ class BrewCurlGhd
     def self.signed?(value)
       query = URI.parse(value).query
       query && URI.decode_www_form(query).any? do |key, _|
-        key.match?(/(?:sig|token|credential|expires|policy|key-pair-id|auth|secret|password)|\A(?:se|sp|sv|sas)\z/i)
+        key.match?(/(?:sig|token|credential|expires|policy|key-pair-id|auth|secret|password)|\A(?:se|sp|sv|sas|jwt)\z/i)
       end
     rescue URI::Error, ArgumentError
       true # An ambiguous query must not silently enter the replaying relay.
@@ -106,17 +106,11 @@ class BrewCurlGhd
     end
 
     def self.protected_headers?(values)
-      return true unless values.is_a?(Array) && values.all? { |value| value.is_a?(String) } &&
-                        values.sum(&:bytesize) <= LIMIT
-
-      values.each do |value|
-        field = FIELD.match(value)
-        return true unless field && !field[2].empty? && !field[2].match?(/[\x00-\x08\x0a-\x1f\x7f]/)
-
-        return true unless PublicRequest::HEADER_NAMES.include?(field[1].downcase)
+      values.any? do |value|
+        name = value.b[/\A[ \t]*([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*[:;]/, 1]
+        name && (name.match?(/\Aproxy-/i) ||
+          name.match?(/(?:\A|[-_])(?:auth(?:entication|orization)?|credentials?|api[-_]?key|access[-_]?key|(?:api|auth|access)[-_]?token|token|secret|password|signature|cookie)(?:\z|[-_])/i))
       end
-
-      false
     end
   end
   # Prepended only to Cask::Download by the reversible installation block.
