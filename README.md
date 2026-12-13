@@ -163,6 +163,20 @@ add 改名、add/wait 失败、任务响应无效、输出或摘要错误均返�
 - 卸载前运行 `brew-curl-ghd disable`，以清除启用配置和 loader。
 - 排查分流时可以设置 `HOMEBREW_BREW_CURL_GHD_LOG` 为自己有权写入的日志绝对路径。`backend=ghd outcome=published` 表示 Ghost 已交付完整文件。`relay=upstream-range` 表示中继已收到并验证上游 206 和对应范围。日志只记录分类、阶段和原因。
 
+## 发布新版本
+
+在同一次提交中提高 `libexec/homebrew-compat.rb` 的 `VERSION`（正式版 `X.Y.Z`），
+并更新 `README.md`。把这笔版本提交推到 `main` 并让它成为该次推送的最新提交。
+等 macOS 和 Linux 两组 CI 测试通过后，GitHub Actions 会在受测提交上创建 `vX.Y.Z`
+源码标签，生成一笔仅更新 Formula 的 `tag`、`revision`、`version` 的后续提交，
+再发布正式 GitHub Release。常规推送、PR 和启用工作流的提交无需发布。
+
+发布失败时可在 GitHub Actions 重新运行原 CI 流程。当前 `main` 仍是该源码提交或由它
+直接生成的 Formula 提交时，重跑会核对并沿用已经成功的步骤。若 `main` 已推进，
+陈旧流程会停止；请以更高的版本号重新提交和推送。冲突的标签或 Release 需要维护者
+先核实，工作流会保留现有对象。仓库规则需要允许内置 `GITHUB_TOKEN` 创建源码标签、
+提交 Formula 更新和创建 Release。
+
 ## 许可与来源
 
 本项目以 MIT 许可发布，见 `LICENSE`。安装接入方式参考并改编自

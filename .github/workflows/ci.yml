@@ -28,3 +28,14 @@ jobs:
           BREW_CURL_GHD_TEST_ROOT="$(cd "$scratch" && pwd -P)"
           export BREW_CURL_GHD_TEST_ROOT
           python3 test/homebrew_integration.py --offline
+          python3 test/version_release_test.py
+
+  release:
+    needs: test
+    if: >-
+      needs.test.result == 'success' && github.event_name == 'push' &&
+      github.repository == 'ercJuL/homebrew-brew-curl-ghd' && github.ref == 'refs/heads/main' &&
+      !github.event.created && !github.event.deleted && !github.event.forced
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
