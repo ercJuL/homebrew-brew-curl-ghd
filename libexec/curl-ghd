@@ -161,7 +161,7 @@ class CurlGhd
 
     # Check even for a resolved URL; Ghost merges its GUI preset at add time.
     public_headers = public_headers.each_with_object({}) { |(key, value), result| result[key.split("-").map(&:capitalize).join("-")] = value }
-    unless public_preset?(public_headers, protected_request)
+    unless public_preset?(public_headers)
       @direct = false unless protected_request
       return unless protected_request
 
@@ -312,7 +312,7 @@ class CurlGhd
     bytes
   end
 
-  def public_preset?(headers, protected_request = false)
+  def public_preset?(headers)
     path = File.join(Etc.getpwuid(Process.uid).dir, "Library/Application Support/GhostDownloader/UserConfig.json")
     return false unless File.exist?(path) || File.symlink?(path)
 
@@ -342,7 +342,6 @@ class CurlGhd
       return false unless preset.is_a?(Hash) && preset.keys.all? { |key| key.is_a?(String) }
       return false unless preset.keys.map(&:downcase).uniq.size == preset.size
       return false unless preset.values.all? { |value| value.is_a?(String) && !value.match?(/[[:cntrl:]]/) }
-      return false if protected_request && preset.any? { |key, value| key.casecmp("cookie").zero? && !value.empty? }
 
       safe_names = BrewCurlGhd::PublicRequest::HEADER_NAMES + %w[
         cookie accept-encoding connection cache-control pragma dnt priority
