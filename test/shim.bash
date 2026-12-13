@@ -563,13 +563,32 @@ if command == "add":
             tasks.write(task + "\t" + name + "\n")
         reply({"result": [{"url": url, "taskId": task, "name": name}]})
     if mode.startswith("direct"):
-        # Direct mode never contacts the declared URL: Ghost itself writes the
-        # bytes into the caller's absolute folder and keeps that file's inode.
+        # Keep the declared URL in the CLI result and use only the local test
+        # origin when exercising Ghost 4.6.6's case-sensitive preset merge.
         actual = name + ".renamed" if mode == "direct-renamed" else name
         if mode not in ("direct-no-write",):
             os.makedirs(folder, exist_ok=True)
             body = os.environ.get("TEST_GHD_DIRECT_BODY",
                                   os.environ.get("TEST_CURL_BODY", "0123456789ab")).encode()
+            if mode == "direct-preset":
+                path = os.path.join(os.environ["TEST_PRIVATE_HOME"], "Library/Application Support",
+                                    "GhostDownloader", "UserConfig.json")
+                with open(path, encoding="utf-8") as config:
+                    network = json.load(config)["Network"]
+                presets = network["HeadersPresets"]
+                if isinstance(presets, str):
+                    presets = json.loads(presets)
+                merged = dict(presets[network.get("CurrentHeadersPreset", 0)]["headers"])
+                for field in headers:
+                    key, _, value = field.partition(":")
+                    merged[key.strip()] = value.strip()
+                with open(os.environ["TEST_GHD_HTTP"], "w", encoding="utf-8") as log:
+                    json.dump(merged, log)
+                local_url = f"http://127.0.0.1:{os.environ['TEST_HTTP_PORT']}/download/preset.bin"
+                request = urllib.request.Request(local_url, headers=merged)
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(request, timeout=5) as response:
+                    body = response.read()
             if mode == "direct-size":
                 body = body[:-1]
             staged = os.path.join(folder, actual)
@@ -1513,6 +1532,113 @@ check "GHCR normal 307: one add and wait pass the signed location" \
       '[ "$status" -eq 0 ] && [ "$(add_count)" -eq 1 ] && [ "$(wait_count)" -eq 1 ] && [ "$(add_url 0)" = "$TEST_DIRECT_LOCATION" ]'
 check "GHCR normal 307: bytes, name and digest survive" \
       '[ "$(cat "$fixture/out/307.bin")" = "$TEST_CURL_BODY" ] && [ "$(add_arg 0 --name)" = "307.bin" ] && [ "$(sha256_of "$fixture/out/307.bin")" = "$resolved_digest" ]'
+
+# A protected GHCR download uses the selected preset's exact Cookie spelling.
+# The private origin receives the fake Ghost's merged headers over loopback.
+for preset_case in default lower mixed empty absent mismatch; do
+  reset
+  export TEST_GHD_ADD_MODE=direct-preset TEST_CURL_MODE=direct-origin
+  export TEST_DIRECT_ORIGIN="$fixture/log/direct-preset.jsonl"
+  export TEST_DIRECT_LOCATION='https://cdn.example.test/preset.bin?sig=syntheticPresetDestination'
+  : >"$TEST_DIRECT_ORIGIN"
+  digest=$(printf '%s\n' "$TEST_HTTP_BODY" | shasum -a 256 | awk '{print $1}')
+  case $preset_case in
+    default)
+      cookie_key=Cookie
+      write_preset '{"Network":{"HeadersPresets":"[{\"name\":\"Default\",\"headers\":{\"User-Agent\":\"Mozilla/5.0\",\"Accept\":\"*/*\",\"Cookie\":\"session=syntheticPresetDefault; theme=dark\"}}]","CurrentHeadersPreset":0}}'
+      ;;
+    lower)
+      cookie_key=cookie
+      write_preset '{"Network":{"HeadersPresets":[{"headers":{}},{"headers":{"cookie":"a=syntheticPresetA; b=syntheticPresetB:part==; flag; c=syntheticPresetC%2F"}}],"CurrentHeadersPreset":1}}'
+      ;;
+    mixed|mismatch)
+      cookie_key=cOoKiE
+      write_preset '{"Network":{"HeadersPresets":[{"headers":{"cOoKiE":"id=syntheticPresetMixed"}}]}}'
+      if [ "$preset_case" = mismatch ]; then digest=$resolved_digest; fi
+      ;;
+    empty)
+      cookie_key=COOKIE
+      write_preset '{"Network":{"HeadersPresets":[{"headers":{"COOKIE":""}}]}}'
+      ;;
+    absent)
+      cookie_key=
+      write_preset '{"Network":{"HeadersPresets":[{"headers":{}}]}}'
+      ;;
+  esac
+  out="$fixture/out/preset.bin"
+  run_shim "$out" "https://ghcr.io/v2/homebrew/core/synthetic/blobs/sha256:$digest" \
+    --header 'Authorization: Bearer syntheticPresetCallerAuth'
+  label="GHCR Cookie preset ($preset_case)"
+  check "$label: one origin lookup, direct add and wait for the returned task" \
+        '[ "$(add_count)" -eq 1 ] && [ "$(wait_count)" -eq 1 ] && [ "$(add_url 0)" = "$TEST_DIRECT_LOCATION" ] && [ "$(wait_ids 0)" = "$(add_task_id 0)" ] && [ "$(curl_events)" -eq 1 ] && ! grep -q "relay=" "$fixture/log/backend.log"'
+  if [ "$preset_case" = mismatch ]; then
+    check "$label: the downloaded file is retained and the digest failure is reported" \
+          '[ "$status" -eq 1 ] && [ "$(reason)" = ghd-checksum ] && [ "$(cat "$out")" = "$TEST_HTTP_BODY" ] && ! grep -q "outcome=published" "$fixture/log/backend.log"'
+  else
+    check "$label: the published file has the expected digest" \
+          '[ "$status" -eq 0 ] && [ "$(sha256_of "$out")" = "$digest" ] && grep -q "outcome=published" "$fixture/log/backend.log"'
+  fi
+  if python3 - "$cookie_key" "$fixture/log" <<'PY'
+import json, sys
+from pathlib import Path
+
+key = sys.argv[1]
+logs = Path(sys.argv[2])
+argv_log = (logs / "ghd.calls").read_text()
+add, = (args for args in map(json.loads, argv_log.splitlines()) if args[0] == "add")
+fields = [add[i + 1].partition(":") for i, arg in enumerate(add[:-1]) if arg in ("-H", "--header")]
+assert [(name, sep, value.strip()) for name, sep, value in fields if name.lower() == "cookie"] == (
+    [(key, ":", "")] if key else [])
+merged = json.loads((logs / "ghd.http").read_text())
+assert {name: value for name, value in merged.items() if name.lower() == "cookie"} == (
+    {key: ""} if key else {})
+request, = map(json.loads, (logs / "http.jsonl").read_text().splitlines())
+assert (request["method"], request["path"]) == ("GET", "/download/preset.bin")
+assert [value for name, value in request["headers"] if name.lower() == "cookie"] == ([""] if key else [])
+for filename in ("ghd.calls", "events", "ghd.http", "http.jsonl", "backend.log", "stdout", "stderr"):
+    content = (logs / filename).read_text()
+    assert "syntheticPreset" not in content.replace("syntheticPresetDestination", ""), filename
+    if filename in ("backend.log", "stdout", "stderr"):
+        assert "syntheticPresetDestination" not in content, filename
+PY
+  then ok "$label: exact empty override and no preset value in merged headers, HTTP, argv or logs"
+  else bad "$label: incorrect override or a preset value reached an observable surface"
+  fi
+done
+
+for preset_case in case-duplicate exact-duplicate malformed authorization caller-cookie; do
+  reset
+  args=()
+  case $preset_case in
+    case-duplicate)
+      write_preset '{"Network":{"HeadersPresets":[{"headers":{"Cookie":"a=syntheticRejectedOne","cookie":"b=syntheticRejectedTwo"}}]}}'
+      ;;
+    exact-duplicate)
+      write_preset '{"Network":{"HeadersPresets":[{"headers":{"Cookie":"a=syntheticRejectedOne","Cookie":"b=syntheticRejectedTwo"}}]}}'
+      ;;
+    malformed) write_preset '{"Network":' ;;
+    authorization)
+      write_preset '{"Network":{"HeadersPresets":[{"headers":{"Cookie":"a=syntheticRejectedCookie","Authorization":"Bearer syntheticRejectedAuth"}}]}}'
+      ;;
+    caller-cookie)
+      write_preset '{"Network":{"HeadersPresets":[{"headers":{"Cookie":"a=syntheticRejectedPreset"}}]}}'
+      args=(--header 'Cookie: a=syntheticRejectedCaller')
+      ;;
+  esac
+  expected_reason=direct-preset
+  out="$fixture/out/preset-rejected.bin"
+  if [ "$preset_case" = caller-cookie ]; then
+    expected_reason=direct-session-headers
+    run_shim "$out" 'https://cdn.example.test/preset.bin?sig=syntheticSignature' "${args[@]}"
+  else
+    run_shim "$out" 'https://cdn.example.test/preset.bin?sig=syntheticSignature'
+  fi
+  check "protected preset ($preset_case): rejects before any Ghost or origin request" \
+        '[ "$status" -eq 1 ] && [ "$(reason)" = "$expected_reason" ] && [ "$(count)" -eq 0 ] && [ ! -s "$TEST_EVENTS" ] && [ ! -s "$TEST_HTTP_LOG" ] && [ ! -e "$out" ]'
+  check "protected preset ($preset_case): no sensitive value reaches argv or diagnostics" \
+        '! grep -q "syntheticRejected" "$TEST_GHD_CALLS" "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr"'
+done
+write_preset '{"Network":{"HeadersPresets":[{"headers":{}}],"CurrentHeadersPreset":0}}'
 
 # An HTTP error with a Location header must not be followed or handed to Ghost.
 reset
