@@ -14,7 +14,7 @@ require_relative "ghost-instance"
 class BrewCurlGhd
   class Error < StandardError; end
 
-  VERSION = "0.2.0"
+  VERSION = "0.3.0"
   # These helpers are shared by the request bridge and its curl child. Only
   # public, dictionary-equivalent headers can be replayed by Ghost's CLI.
   module PublicRequest

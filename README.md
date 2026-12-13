@@ -76,10 +76,10 @@ URL 用于后续分段或重试，并再次附带原任务头。因此适配器�
 Ghost 完成后必须全文件核对 SHA-256，错误不能报告成功。
 
 认证下载的发现请求分两种：常规源站使用一次不跟跳、不重试、不写正文的 HEAD；GHCR 的
-`/blobs/sha256:...` 使用一次不跟跳、不重试、`--max-filesize 1`、`--output /dev/null`、
-`--dump-header -` 的 GET，因为实测该服务对 HEAD 返回 200 而不给出 Location，只有响应头
-才披露签名 CDN。有界 GET 只访问 unsigned blob 原站，不会访问签名目标；两种发现路径得到的
-Location 都必须唯一、合法、含签名参数且是 HTTPS。两者都不把源站凭据交给 Ghost，但都不能证明
+`/blobs/sha256:...` 使用一次不跟跳、不重试、`--range 0-0` 的 GET，响应头经独立文件
+描述符捕获、正文经有界管道读取并在超出上限时停止，只有响应头才披露签名 CDN，实际行为以
+`libexec/curl-ghd` 为准。有界 GET 只访问 unsigned blob 原站，不会访问签名目标；两种发现
+路径得到的 Location 都必须唯一、合法、含签名参数且是 HTTPS。两者都不把源站凭据交给 Ghost，但都不能证明
 后续 GET 不会跳转；安全边界依赖于提交给 Ghost 的头已经没有源站凭据。
 
 **完整签名 URL 会进入 Ghost 信任范围。** 本机进程查看命令行、Ghost 任务持久化、历史和日志
