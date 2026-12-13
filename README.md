@@ -4,6 +4,8 @@
 [Ghost Downloader](https://github.com/XiaoYouChR/Ghost-Downloader-3) 的文件下载器完成，
 其余请求仍由 Homebrew 原本选中的 curl 执行。
 
+**0.3.1** 修复了 Ghost 预设 Cookie 非空时误触发 `direct-preset` 回退的问题。直连时按预设中的原键名传入空值，无需修改 Ghost 配置。
+
 安装本身**不会**改变任何下载行为，只有显式运行 `brew-curl-ghd enable` 才会接管。
 
 ```sh
