@@ -45,6 +45,13 @@ HELLO_URL = (
 )
 HELLO_FORMULA_SHA256 = "2a003a319028369ab54ff7c974885c149a40346a28d01d60084e446826c42167"
 HELLO_BOTTLE_SHA256 = "4dd2596c2e897c81eae2dbf5030da37b43e797d217f0f0892d39343d0b8c2ca7"
+GHCR_CDN_HOST = "pkg-containers.githubusercontent.com"
+PUBLIC_HEADER_NAMES = ("accept", "accept-language", "user-agent")
+NEUTRAL_HEADER_NAMES = (
+    "cookie", "accept-encoding", "connection", "cache-control", "pragma", "dnt", "priority",
+    "upgrade-insecure-requests", "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site",
+    "sec-fetch-user", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+)
 RUNTIME = (
     "bin/brew-curl-ghd", "libexec/curl-ghd", "libexec/curl-loader.sh",
     "libexec/homebrew-compat.rb", "libexec/ghost-instance.rb",
@@ -63,6 +70,7 @@ pids.sort().join(',');
 WITNESS = r"""#!/usr/bin/ruby
 require 'json'
 require 'open3'
+require 'uri'
 
 operation = ARGV.fetch(0)
 raise 'Unexpected Ghost operation' unless %w[--version add wait].include?(operation)
@@ -82,6 +90,10 @@ def verify_app(root, trace, operation, phase, expected_pid)
 end
 
 begin
+  if operation == '--version'
+    emit(trace, 'ghd version invoked')
+    raise 'Unexpected Ghost version probe in candidate' if config['candidate']
+  end
   normal, status = Open3.capture2('/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR')
   actual = File.realpath(ENV.fetch('TMPDIR'))
   raise 'Adapter supplied a different temporary namespace' unless status.success? && actual == File.realpath(normal.strip)
@@ -92,6 +104,37 @@ begin
   if operation == 'add' && config['expected_original_url']
     raise 'Unexpected download URL' unless ARGV.fetch(1, '') == config['expected_original_url']
     emit(trace, "ghd add url #{config['expected_original_url']}")
+  elsif operation == 'add' && config['expected_resolved_host']
+    # Candidate GHCR path: the adapter resolves the signed blob URL to the signed
+    # public CDN host. Never log the URL, signature or decoded query values.
+    begin
+      raw_url = ARGV.fetch(1, '')
+      raise URI::InvalidURIError if raw_url.match?(/[[:space:][:cntrl:]\\]/)
+      address = URI.parse(raw_url)
+      signed = URI.decode_www_form(address.query.to_s).any? do |key, value|
+        key.match?(/\A(?:sig|signature|x-amz-signature|token|jwt)\z/i) && !value.empty?
+      end
+    rescue URI::Error, ArgumentError
+      raise 'Unexpected resolved transport'
+    end
+    raise 'Unexpected resolved transport' unless address.scheme == 'https' &&
+      (address.port.nil? || address.port == 443) &&
+      address.host == config.fetch('expected_resolved_host') && address.userinfo.nil? && address.fragment.nil? && signed
+    folder, name = ARGV.values_at(3, 5)
+    raise 'Unexpected Ghost target' unless ARGV.values_at(2, 4) == %w[--folder --name] &&
+      File.absolute_path(folder) == folder && folder == config.fetch('expected_download_folder') &&
+      name.match?(/\A[0-9a-f]{64}#{Regexp.escape(config.fetch('expected_name_suffix'))}\z/)
+    pairs = ARGV.drop(6).each_slice(2)
+    raise 'Unexpected Ghost header' unless ARGV.length.even? && pairs.all? do |option, header|
+      field = header&.match(/\A([A-Za-z-]+):[ \t]*([^\x00-\x1f\x7f]*)\z/)
+      key = field && field[1].downcase
+      value = field && field[2]
+      next true if option == '--header' && field && config.fetch('allowed_public_headers').include?(key)
+      next false unless option == '--header' && field && config.fetch('allowed_neutralized_headers').include?(key)
+
+      value.empty? || (key == 'accept-encoding' && value == 'identity')
+    end
+    emit(trace, 'ghd add resolved public target verified')
   end
   output, status = Open3.popen2(config.fetch('ghd'), *ARGV) do |input, stdout, waiter|
     input.close
@@ -548,7 +591,7 @@ end
         return self.prefix / "Library/Taps/qa/homebrew-public-assets"
 
     def phase(self, name, command, *args, private_decision_log=False, timeout=None,
-              direct=False):
+              direct=False, resolved_url=False):
         log_offsets = [path.stat().st_size for path in (self.decisions, self.trace)]
         for path in (self.decisions, self.trace):
             with path.open("a", encoding="utf-8") as stream:
@@ -568,6 +611,12 @@ end
         if direct:
             self.report.require(f"{name}: the transfer used the declared original URL",
                                 "transport=original-url" in decisions and "relay=" not in decisions)
+        if resolved_url:
+            self.report.require(f"{name}: Ghost received the signed CDN URL without a loopback relay",
+                                trace.splitlines().count("ghd add resolved public target verified") == 1
+                                and decisions.splitlines().count("curl-ghd: transport=resolved-url") == 1
+                                and re.search(r"relay=|relay-mode=|loopback|127\.0\.0\.1|\[::1\]|localhost",
+                                              decisions) is None)
         self.same_gui(name)
         return decisions, trace
 
@@ -583,7 +632,7 @@ end
         self.report.require(f"installed asset {version} has SHA-256 {expected}",
                             version in versions and prefix.resolve().name == version and sha256(asset) == expected)
 
-    def verify_downloads(self, asset_tap):
+    def verify_downloads(self, asset_tap, *, candidate=False):
         curl_sh = self.prefix / "Library/Homebrew/utils/curl.sh"
         cask_sh = self.prefix / "Library/Homebrew/cask/download.rb"
         original = curl_sh.read_bytes()
@@ -598,8 +647,25 @@ end
             self.phase("adapter self-test", self.control, "test", private_decision_log=True)
             self.phase("public HTTPS", self.brew, "fetch", ASSET)
             self.cached_digest("public HTTPS", "*--LICENSE", LICENSE_SHA256)
-            self.phase("public hello bottle", self.brew, "fetch", "hello")
-            self.cached_digest("public hello bottle", "*--hello--*bottle*.tar.gz", HELLO_BOTTLE_SHA256)
+            label = "public hello bottle"
+            if candidate:
+                witness_path = self.root / "ghost-witness.json"
+                witness = witness_path.read_text()
+                witness_path.write_text(json.dumps({
+                    **json.loads(witness),
+                    "expected_resolved_host": GHCR_CDN_HOST,
+                    "expected_download_folder": str((self.cache / "downloads").resolve()),
+                    "expected_name_suffix": "--hello--2.12.2.arm64_tahoe.bottle.tar.gz.incomplete",
+                    "allowed_public_headers": PUBLIC_HEADER_NAMES,
+                    "allowed_neutralized_headers": NEUTRAL_HEADER_NAMES,
+                }))
+                try:
+                    self.phase(label, self.brew, "fetch", "hello", resolved_url=True)
+                finally:
+                    witness_path.write_text(witness)
+            else:
+                self.phase(label, self.brew, "fetch", "hello")
+            self.cached_digest(label, "*--hello--*bottle*.tar.gz", HELLO_BOTTLE_SHA256)
             # Empty this phase's cache so ordinary install performs its own download.
             self.cache = self.root / "cache-entries"
             self.cache.mkdir()
@@ -685,12 +751,19 @@ def main():
                         installed = environment.install_adapter(source, version)
                         if options.candidate:
                             environment.install_candidate(installed)
+                            candidate_offset = len(environment.trace.read_text())
+                            (root / "ghost-witness.json").write_text(json.dumps({
+                                "pid": pid, "ghd": ghd, "candidate": True,
+                            }))
                         if not options.godot_only:
                             assets = environment.prepare_assets()
-                            environment.verify_downloads(assets)
+                            environment.verify_downloads(assets, candidate=options.candidate)
                         if options.candidate:
                             environment.verify_godot(options.godot_sha)
                         all_trace = environment.trace.read_text()
+                        if options.candidate:
+                            report.require("candidate issued zero Ghost version probes",
+                                           "ghd version invoked" not in all_trace[candidate_offset:])
                         report.require("all actual ghd command witnesses passed", "WITNESS ERROR" not in all_trace)
                     finally:
                         environment.same_gui("after real integration")

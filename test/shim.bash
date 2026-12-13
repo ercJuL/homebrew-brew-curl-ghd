@@ -372,6 +372,16 @@ def emit(status, headers, payload):
     sys.stdout.buffer.write(payload)
     sys.stdout.buffer.flush()
 
+if mode.startswith("direct-origin"):
+    # Model the origin only: no TLS/network call, destination is never fetched.
+    with open(os.environ["TEST_DIRECT_ORIGIN"], "a", encoding="utf-8") as log:
+        json.dump({"argv": argv, "stdin": sys.stdin.read()}, log)
+        log.write("\n")
+    if mode == "direct-origin-fail":
+        raise SystemExit(7)
+    location = os.environ["TEST_DIRECT_LOCATION"]
+    sys.stdout.write("HTTP/1.1 302 Found\r\nLocation: " + location + "\r\nContent-Length: 0\r\n\r\n")
+    raise SystemExit(0)
 if mode == "error":
     raise SystemExit(7)
 if mode == "download-error" and target:
@@ -468,8 +478,15 @@ def reply(payload, code=0):
 if not argv:
     raise SystemExit(2)
 if argv[0] == "--version":
-    print("ghd (Ghost Downloader) " + os.environ.get("TEST_GHD_VERSION", "4.6.4"))
-    raise SystemExit(0)
+    # ghd availability is checked by looking for an executable, never by probing
+    # its version. A real --version call is a contract violation.
+    with open(os.environ["TEST_GHD_CALLS"], "a", encoding="utf-8") as log:
+        log.write(json.dumps(argv) + "\n")
+    # This witness survives reset(), unlike the per-case call journal.
+    with open(os.environ["TEST_GHD_CHILD_TMPDIR"] + ".version", "a") as log:
+        log.write("forbidden --version\n")
+    sys.stderr.write("ghd: --version is never used by brew-curl-ghd\n")
+    raise SystemExit(64)
 
 command, rest = argv[0], argv[1:]
 mode = os.environ.get("TEST_GHD_" + command.upper() + "_MODE", "ok")
@@ -715,6 +732,14 @@ export HOMEBREW_BREW_CURL_GHD_LOG="$fixture/log/backend.log"
 export TEST_CURL_BODY="0123456789ab"
 export TEST_GHD_VERSION="4.6.4"
 
+export TEST_PRIVATE_HOME="$fixture/home"
+mkdir -p "$TEST_PRIVATE_HOME"
+preset_dir="$TEST_PRIVATE_HOME/Library/Application Support/GhostDownloader"
+mkdir -p "$preset_dir"
+write_preset() { printf '%s\n' "$1" >"$preset_dir/UserConfig.json"; }
+# Production is conservative: no UserConfig or no presets means relay. Every
+# direct case starts from one synthetic empty-header preset.
+write_preset '{"Network":{"HeadersPresets":[{"headers":{}}],"CurrentHeadersPreset":0}}'
 reset() {
   rm -rf "$fixture/out"; mkdir -p "$fixture/out"
   : >"$TEST_EVENTS"; : >"$TEST_GHD_CALLS"; : >"$TEST_GHD_TASKS"; : >"$TEST_GHD_HTTP"
@@ -726,6 +751,7 @@ reset() {
         TEST_GHD_PARTIAL_NAME TEST_CURL_EXIT TEST_GHD_INODE \
         TEST_GHD_SIDE_FILE TEST_GHD_DIRECT_BODY TEST_GHD_DIRECT_MTIME \
         HOMEBREW_BREW_CURL_GHD_CASK_REQUEST
+  unset TEST_DIRECT_ORIGIN TEST_DIRECT_LOCATION TEST_CURL_MODE_DUMMY
   export TEST_GHD_VERSION="4.6.4" TEST_CURL_BODY="0123456789ab" \
          TEST_CURL_ETAG='"0123456789abcdef"' TEST_CURL_MTIME="Wed, 01 Jan 2020 00:00:00 GMT"
 }
@@ -994,40 +1020,25 @@ then ok "dynamic ranges: a prefix was consumed, closed and resumed"
 else bad "dynamic ranges: the prefix was not resumed from its offset"
 fi
 
-# The same signed request can be repeated and still streams by range.
+# Reusable signed HTTPS URLs go directly to Ghost on each independent call.
 reset
-signed_repeat="$origin/download/repeat.bin?X-Amz-Signature=syntheticRepeat&X-Amz-Expires=60"
+export TEST_GHD_ADD_MODE=direct
+signed_repeat="https://downloads.example.test/download/repeat.bin?X-Amz-Signature=syntheticRepeat&X-Amz-Expires=60"
 for copy in 1 2; do
-  run_shim_native "$fixture/out/repeat-$copy.bin" "$signed_repeat"
-  check "signed range $copy: the download exits 0" '[ "$status" -eq 0 ]'
-  check "signed range $copy: the bytes are published directly" \
-        '[ "$(cat "$fixture/out/repeat-'"$copy"'.bin")" = "$TEST_HTTP_BODY" ]'
+  run_shim "$fixture/out/repeat-$copy.bin" "$signed_repeat"
+  check "signed repeat $copy: the download exits 0" '[ "$status" -eq 0 ]'
+  check "signed repeat $copy: the bytes are published directly" \
+        '[ "$(cat "$fixture/out/repeat-'"$copy"'.bin")" = "$TEST_CURL_BODY" ]'
 done
-check "signed range: both repeats created their own Ghost task" '[ "$(add_count)" -eq 2 ] && [ "$(wait_count)" -eq 2 ]'
-check "signed range: the signature never reaches a ghd call" '! grep -q "syntheticRepeat" "$TEST_GHD_CALLS"'
-if python3 - "$TEST_GHD_HTTP" <<'PY'
-import sys
-lines = [line.split() for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
-probes = [parts for parts in lines if parts[0] == "probe"]
-bodies = [parts for parts in lines if parts[0] == "body"]
-assert len(probes) == 2 and all(parts[2] == "206" for parts in probes), probes
-assert len(bodies) >= 4 and all(parts[1] != "-" for parts in bodies), bodies
-PY
-then ok "signed range: every repeat used a 206 probe and ranged bodies"
-else bad "signed range: a repeat fell back to a whole-body request"
-fi
-check "signed range: both repeats streamed ranges upstream" \
-      '[ "$(grep -c "relay-mode=range" "$fixture/log/backend.log")" -eq 2 ]'
-if python3 - "$TEST_HTTP_LOG" <<'PY'
-import json, sys
-rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
-gets = [row for row in rows if row["method"] == "GET"]
-assert len(gets) >= 4, rows
-assert all([v for k, v in row["headers"] if k.lower() == "range"] for row in gets), rows
-PY
-then ok "signed range: the origin saw only ranged upstream requests"
-else bad "signed range: a repeat was served from a whole-body copy"
-fi
+check "signed repeat: each call created exactly one task and wait" '[ "$(add_count)" -eq 2 ] && [ "$(wait_count)" -eq 2 ]'
+check "signed repeat: both URLs retain their original bytes" '[ "$(add_url 0)" = "$signed_repeat" ] && [ "$(add_url 1)" = "$signed_repeat" ]'
+check "signed repeat: each wait uses its returned task ID" '[ "$(wait_ids 0)" = "$(add_task_id 0)" ] && [ "$(wait_ids 1)" = "$(add_task_id 1)" ]'
+check "signed repeat: distinct filenames and absolute folder survive" \
+      '[ "$(add_arg 0 --name)" = "repeat-1.bin" ] && [ "$(add_arg 1 --name)" = "repeat-2.bin" ] && [ "$(add_arg 0 --folder)" = "$fixture/out" ] && [ "$(add_arg 1 --folder)" = "$fixture/out" ]'
+check "signed repeat: neither transfer uses native curl" '[ "$(curl_events)" -eq 0 ]'
+check "signed repeat: neither transfer uses a relay" '[ ! -s "$TEST_GHD_HTTP" ] && [ ! -s "$TEST_HTTP_LOG" ]'
+check "signed repeat: no signature appears in diagnostic logs" '! grep -q "syntheticRepeat\|X-Amz" "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr"'
+check "signed repeat: both transfers report original URL transport" '[ "$(grep -c "transport=original-url" "$fixture/log/backend.log")" -eq 2 ]'
 
 # A cookie-bound request must use one curl session: the origin sees a plain
 # 200 probe (no Range advertised) and one ordinary body GET.
@@ -1099,18 +1110,18 @@ run_shim "$fixture/out/plain file.bin" "$rawname"
 check "a URL with a literal space falls back to curl" '[ "$(add_count)" -eq 0 ] && grep -q "^curl " "$TEST_EVENTS"'
 check "a URL with a literal space reaches curl unchanged" 'grep -Fq "plain file.bin" "$TEST_EVENTS"'
 
-# A private-looking query parameter must reach Ghost's upstream transfer but
-# must never be handed to ghd, its wait call or the adapter's own log.
+# A signed query reaches Ghost byte-for-byte and stays out of diagnostics.
 reset
+export TEST_GHD_ADD_MODE=direct
 wwile="https://downloads.example.test/q.bin?X-Amz-Signature=abc123&token=c0ffee"
 run_shim "$fixture/out/q.bin" "$wwile"
-check "a signed query is downloaded through Ghost" 'grep -q "^curl .*q.bin" "$TEST_EVENTS" && [ "$(add_count)" -eq 1 ]'
+check "a signed query is downloaded through Ghost" '[ "$status" -eq 0 ] && [ "$(add_count)" -eq 1 ] && [ "$(curl_events)" -eq 0 ]'
 check "a signed query publishes the transferred bytes" '[ "$(cat "$fixture/out/q.bin")" = "0123456789ab" ]'
 check "a signed query uses the task ID returned by add" '[ "$(wait_ids 0)" = "$(add_task_id 0)" ]'
-check "the signed query value is not written to the backend log" \
-      '! grep -q "c0ffee\|abc123" "$fixture/log/backend.log" 2>/dev/null'
-check "the signed query value never reaches a ghd call" \
-      '! grep -q "c0ffee\|abc123" "$TEST_GHD_CALLS"'
+check "the signed query value is not written to diagnostic logs" \
+      '! grep -q "c0ffee\|abc123" "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr"'
+check "the signed query reaches Ghost unchanged without a relay" \
+      '[ "$(add_url 0)" = "$wwile" ] && [ ! -s "$TEST_GHD_HTTP" ]'
 
 # ===========================================================================
 # 2. Requests that cannot keep curl semantics fall back with the original
@@ -1178,8 +1189,9 @@ for variable in HTTPS_PROXY SSL_CERT_FILE CURL_CA_BUNDLE; do
   env "$variable=$fixture/out/override" "$shim" --disable --cookie /dev/null \
       --fail --silent --output "$fixture/out/e.bin" --location \
       https://downloads.example.test/e.bin >/dev/null 2>&1
+  env_status=$?
   check "$variable keeps the download working" \
-        '[ "$status" -eq 0 ] && [ "$(cat "$fixture/out/e.bin")" = "0123456789ab" ]'
+        '[ "$env_status" -eq 0 ] && [ "$(cat "$fixture/out/e.bin")" = "0123456789ab" ]'
   check "$variable records one backend decision" \
         '[ "$(grep -c "backend=" "$fixture/log/backend.log")" -eq 1 ]'
 done
@@ -1205,27 +1217,18 @@ check "writing to stdout falls back to curl" '[ "$(add_count)" -eq 0 ]'
 sensitive="$fixture/log/sensitive.txt"
 
 reset
-signed="$origin/download/signed.bin?X-Amz-Signature=syntheticSigValue&X-Amz-Credential=AKIA%2FSYNTHETIC"
-run_shim_native "$fixture/out/signed.bin" "$signed"
+export TEST_GHD_ADD_MODE=direct
+signed="https://downloads.example.test/download/signed.bin?X-Amz-Signature=syntheticSigValue&X-Amz-Credential=AKIA%2FSYNTHETIC"
+run_shim "$fixture/out/signed.bin" "$signed"
 check "signed query: Ghost completes the download" '[ "$status" -eq 0 ]'
-check "signed query: the body is published directly" '[ "$(cat "$fixture/out/signed.bin")" = "$TEST_HTTP_BODY" ]'
+check "signed query: the body is published directly" '[ "$(cat "$fixture/out/signed.bin")" = "$TEST_CURL_BODY" ]'
 check "signed query: add and wait share the returned ID" '[ "$(wait_count)" -eq 1 ] && [ "$(wait_ids 0)" = "$(add_task_id 0)" ]'
 check "signed query: the absolute parent and basename reach ghd" \
       '[ "$(add_arg 0 --folder)" = "$fixture/out" ] && [ "$(add_arg 0 --name)" = "signed.bin" ]'
-check "signed query: no secret reaches a ghd call" '! grep -q "syntheticSigValue\|AKIA" "$TEST_GHD_CALLS"'
-check "signed query: no secret reaches the backend log" \
-      '! grep -q "syntheticSigValue\|AKIA" "$fixture/log/backend.log" 2>/dev/null'
-if python3 - "$TEST_HTTP_LOG" <<'PY'
-import json, sys
-rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
-paths = [row["path"] for row in rows if row["method"] == "GET"]
-assert any(path.startswith("/download/signed.bin?")
-           and "X-Amz-Signature=syntheticSigValue" in path
-           and "X-Amz-Credential=AKIA%2FSYNTHETIC" in path for path in paths), paths
-PY
-then ok "signed query: the upstream request kept the signed query"
-else bad "signed query: the upstream request lost the signed query"
-fi
+check "signed query: exactly one original URL reaches ghd" '[ "$(add_count)" -eq 1 ] && [ "$(add_url 0)" = "$signed" ]'
+check "signed query: no secret reaches diagnostic logs" \
+      '! grep -q "syntheticSigValue\|AKIA" "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr"'
+check "signed query: no native request or relay is started" '[ "$(curl_events)" -eq 0 ] && [ ! -s "$TEST_GHD_HTTP" ] && [ ! -s "$TEST_HTTP_LOG" ]'
 
 reset
 userinfo="http://syntheticUser:syntheticPassword@127.0.0.1:$TEST_HTTP_PORT/download/auth.bin"
@@ -1265,23 +1268,23 @@ fi
 
 reset
 run_shim_native "$fixture/out/headers.bin" "$origin/download/headers.bin" \
-  --header "X-Api-Key: syntheticApiKey" \
+  --header "X-Extra: syntheticApiKey" \
   --header "X-Multi: syntheticOne" --header "X-Multi: syntheticTwo"
-check "repeated headers: Ghost completes the download" '[ "$status" -eq 0 ]'
-check "repeated headers: no header value reaches a ghd call" \
+check "ordinary headers: Ghost completes the download" '[ "$status" -eq 0 ]'
+check "ordinary headers: no header value reaches a ghd call" \
   '! grep -q "syntheticApiKey\|syntheticOne\|syntheticTwo" "$TEST_GHD_CALLS"'
-check "repeated headers: no header value reaches the backend log" \
+check "ordinary headers: no header value reaches the backend log" \
   '! grep -q "syntheticApiKey\|syntheticOne\|syntheticTwo" "$fixture/log/backend.log" 2>/dev/null'
 if python3 - "$TEST_HTTP_LOG" <<'PY'
 import json, sys
 rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
 last = rows[-1]
 values = lambda name: [v for k, v in last["headers"] if k.lower() == name]
-assert values("x-api-key") == ["syntheticApiKey"], last
+assert values("x-extra") == ["syntheticApiKey"], last
 assert values("x-multi") == ["syntheticOne", "syntheticTwo"], last
 PY
-then ok "repeated headers: the origin saw custom and repeated values"
-else bad "repeated headers: custom or repeated values were changed"
+then ok "ordinary headers: the origin saw custom and repeated values"
+else bad "ordinary headers: custom or repeated values were changed"
 fi
 
 reset
@@ -1327,24 +1330,24 @@ check "cookie jar: no synthetic response cookie is logged" \
   '! grep -q "syntheticJarValue" "$fixture/log/backend.log" 2>/dev/null'
 
 reset
-printf 'Authorization: Bearer syntheticStdinToken\nX-Line-Two: syntheticSecondValue\n' >"$sensitive"
+printf 'X-Extra: Bearer syntheticStdinToken\nX-Line-Two: syntheticSecondValue\n' >"$sensitive"
 run_shim_native "$fixture/out/stdin.bin" "$origin/download/stdin.bin" --header "@-" <"$sensitive"
-check "stdin headers: Ghost completes the download" '[ "$status" -eq 0 ]'
-check "stdin headers: the body is published directly" '[ "$(cat "$fixture/out/stdin.bin")" = "$TEST_HTTP_BODY" ]'
-check "stdin headers: no stdin header value reaches a ghd call" \
+check "ordinary stdin headers: Ghost completes the download" '[ "$status" -eq 0 ]'
+check "ordinary stdin headers: the body is published directly" '[ "$(cat "$fixture/out/stdin.bin")" = "$TEST_HTTP_BODY" ]'
+check "ordinary stdin headers: no stdin header value reaches a ghd call" \
   '! grep -q "syntheticStdinToken\|syntheticSecondValue" "$TEST_GHD_CALLS"'
-check "stdin headers: no stdin header value reaches the backend log" \
+check "ordinary stdin headers: no stdin header value reaches the backend log" \
   '! grep -q "syntheticStdinToken\|syntheticSecondValue" "$fixture/log/backend.log" 2>/dev/null'
 if python3 - "$TEST_HTTP_LOG" <<'PY'
 import json, sys
 rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
 last = rows[-1]
 values = lambda name: [v for k, v in last["headers"] if k.lower() == name]
-assert values("authorization") == ["Bearer syntheticStdinToken"], last
+assert values("x-extra") == ["Bearer syntheticStdinToken"], last
 assert values("x-line-two") == ["syntheticSecondValue"], last
 PY
-then ok "stdin headers: every stdin header line reached the origin"
-else bad "stdin headers: the stdin header block did not reach the origin"
+then ok "ordinary stdin headers: every stdin header line reached the origin"
+else bad "ordinary stdin headers: the stdin header block did not reach the origin"
 fi
 
 reset
@@ -1361,36 +1364,66 @@ then ok "redirect: the origin saw the redirect and its destination"
 else bad "redirect: the followed request sequence is wrong"
 fi
 
-# Native curl and the Ghost path must produce the same request semantics for
-# the same sensitive arguments.
+# Authentication plus session Cookie cannot be represented by direct Ghost.
 reset
-/usr/bin/curl -qfsSL --header "Authorization: Bearer syntheticCompareToken" \
-  --cookie "session=syntheticCompareCookie" --output "$fixture/out/native.bin" \
-  "$origin/compare.bin?run=native" >/dev/null 2>&1
 run_shim_native "$fixture/out/ghost.bin" "$origin/compare.bin?run=ghost" \
   --header "Authorization: Bearer syntheticCompareToken" --cookie "session=syntheticCompareCookie"
-check "cross-source: the Ghost path downloaded the same bytes" \
-  '[ "$(cat "$fixture/out/ghost.bin")" = "$(cat "$fixture/out/native.bin")" ]'
-if python3 - "$TEST_HTTP_LOG" <<'PY'
+check "cross-source: protected Cookie conjunction fails before add or HEAD" \
+  '[ "$status" -ne 0 ] && [ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 0 ] && [ ! -s "$TEST_HTTP_LOG" ]'
+check "cross-source: no payload, relay or sensitive diagnostics" \
+  '[ ! -e "$fixture/out/ghost.bin" ] && [ ! -s "$TEST_GHD_HTTP" ] && ! grep -q "syntheticCompare" "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr"'
+
+# Protected origin resolution uses one bounded request, then only Ghost.
+for protected_case in auth ghcr; do
+  reset
+  export TEST_GHD_ADD_MODE=direct TEST_CURL_MODE=direct-origin
+  export TEST_DIRECT_ORIGIN="$fixture/log/direct-$protected_case.jsonl"
+  export TEST_DIRECT_LOCATION='https://cdn.example.test/blob.bin?X-Amz-Signature=syntheticLocation&X-Amz-Credential=synthetic%2Fscope'
+  : >"$TEST_DIRECT_ORIGIN"
+  origin_headers="$fixture/log/origin-$protected_case.headers"
+  printf 'X-Api-Key: syntheticOriginKey\r\nX-Extra: syntheticOriginExtra\r\n' >"$origin_headers"
+  if [ "$protected_case" = ghcr ]; then
+    expected_digest=$(printf '%s' "$TEST_CURL_BODY" | shasum -a 256 | awk '{print $1}')
+    protected_url="https://ghcr.io/v2/homebrew/core/synthetic/blobs/sha256:$expected_digest"
+  else
+    protected_url='https://origin.example.test/auth.bin?download=1'
+  fi
+  run_shim "$fixture/out/protected.bin" "$protected_url" --header '@-' <"$origin_headers"
+  check "$protected_case direct: succeeds with one add and returned wait ID" \
+    '[ "$status" -eq 0 ] && [ "$(add_count)" -eq 1 ] && [ "$(wait_count)" -eq 1 ] && [ "$(wait_ids 0)" = "$(add_task_id 0)" ]'
+  check "$protected_case direct: signed destination, exact target and bytes survive" \
+    '[ "$(add_url 0)" = "$TEST_DIRECT_LOCATION" ] && [ "$(add_arg 0 --folder)" = "$fixture/out" ] && [ "$(add_arg 0 --name)" = "protected.bin" ] && [ "$(cat "$fixture/out/protected.bin")" = "$TEST_CURL_BODY" ]'
+  check "$protected_case direct: Ghost receives no origin credentials or caller fields" \
+    '! grep -q "syntheticOrigin" "$TEST_GHD_CALLS" && [ -z "$(add_headers 0)" ]'
+  check "$protected_case direct: no relay or sensitive diagnostic values" \
+    '[ ! -s "$TEST_GHD_HTTP" ] && ! grep -q "syntheticOrigin\|syntheticLocation\|synthetic%2F" "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr"'
+  if python3 - "$TEST_DIRECT_ORIGIN" "$protected_case" "$protected_url" "$origin_headers" <<'PY'
 import json, sys
-rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
-by_run = {}
-for row in rows:
-    for part in row["path"].partition("?")[2].split("&"):
-        if part.startswith("run="):
-            by_run[part[4:]] = row
-assert set(by_run) >= {"native", "ghost"}, by_run
-def headers(row):
-    return {k.lower(): v for k, v in row["headers"]
-            if k.lower() in ("authorization", "cookie", "user-agent")}
-native, ghost = by_run["native"], by_run["ghost"]
-assert native["method"] == ghost["method"], (native, ghost)
-assert headers(native)["authorization"] == headers(ghost)["authorization"]
-assert headers(native)["cookie"] == headers(ghost)["cookie"]
+rows = [json.loads(line) for line in open(sys.argv[1])]
+assert len(rows) == 1, rows
+argv, stdin = rows[0]["argv"], rows[0]["stdin"]
+assert argv[argv.index("--url") + 1] == sys.argv[3]
+assert "--location" not in argv and "--retry" not in argv and "--range" not in argv
+assert argv[argv.index("--header") + 1] == "@-"
+expected = "Accept-Language: en\n" + open(sys.argv[4], "rb").read().decode() + "User-Agent: curl/8.7.1\n"
+assert stdin == expected, repr(stdin)
+assert argv[argv.index("--max-redirs") + 1] == "0"
+assert argv[argv.index("--max-time") + 1] == "30"
+if sys.argv[2] == "ghcr":
+    assert "--head" not in argv
+    assert argv[argv.index("--max-filesize") + 1] == "1"
+    assert argv[argv.index("--output") + 1] == "/dev/null"
+    assert argv[argv.index("--dump-header") + 1] == "-"
+else:
+    assert "--head" in argv and "--max-filesize" not in argv
 PY
-then ok "cross-source: native curl and Ghost sent the same authorization and cookie"
-else bad "cross-source: native curl and Ghost request semantics differ"
-fi
+  then ok "$protected_case direct: one bounded origin request preserves stdin bytes"
+  else bad "$protected_case direct: origin method, bounds or stdin changed"
+  fi
+  if [ "$protected_case" = ghcr ]; then
+    check "GHCR direct: published digest matches the blob URL" '[ "$(sha256_of "$fixture/out/protected.bin")" = "$expected_digest" ]'
+  fi
+done
 
 # ===========================================================================
 # 3. add / wait failures and malformed JSON return nonzero and never start a
@@ -1412,6 +1445,53 @@ for mode in fail invalid-json missing-id two-results empty-result; do
   check "$label publishes nothing" '[ ! -e "$fixture/out/f.bin" ]'
   check "$label leaves exactly one Ghost task" '[ "$(add_count)" -eq 1 ]'
 done
+# An unusable protected origin is rejected before any Ghost task.
+reset
+export TEST_CURL_MODE=direct-origin-fail
+export TEST_DIRECT_ORIGIN="$fixture/log/direct-fail.jsonl"
+: >"$TEST_DIRECT_ORIGIN"
+one_use='https://origin.example.test/once.bin?download=1&one_time=true'
+run_shim "$fixture/out/once.bin" "$one_use"
+check "one-use protected URL fails before add or native fallback" \
+  '[ "$status" -ne 0 ] && [ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 0 ]'
+check "one-use protected URL leaves no payload, relay or secret log" \
+  '[ ! -e "$fixture/out/once.bin" ] && [ ! -s "$TEST_GHD_HTTP" ] && ! grep -q "one_time" "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr"'
+
+# A wrong digest is detected only after the matching task completed.
+reset
+export TEST_GHD_ADD_MODE=direct TEST_GHD_DIRECT_BODY='wrong-digest-body'
+bad_digest=$(python3 -c 'import hashlib; print(hashlib.sha256(b"0123456789ab").hexdigest())')
+run_shim "$fixture/out/digest.bin" "https://ghcr.io/v2/homebrew/core/synthetic/blobs/sha256:$bad_digest"
+check "GHCR digest mismatch fails after the returned task was waited" \
+  '[ "$status" -ne 0 ] && [ "$(add_count)" -eq 1 ] && [ "$(wait_count)" -eq 1 ] && [ "$(wait_ids 0)" = "$(add_task_id 0)" ]'
+check "GHCR digest mismatch reports its reason and never publishes" \
+  'grep -q "reason=ghd-checksum" "$fixture/log/backend.log" && ! grep -q "outcome=published" "$fixture/log/backend.log"'
+check "GHCR digest mismatch preserves the Ghost-written file and adds no relay" \
+  '[ "$(cat "$fixture/out/digest.bin")" = "wrong-digest-body" ] && [ ! -s "$TEST_GHD_HTTP" ]'
+
+# A protected request cannot use --dump-header, and the same path must retry cleanly.
+reset
+export TEST_GHD_ADD_MODE=direct TEST_CURL_MODE=direct-origin
+export TEST_DIRECT_ORIGIN="$fixture/log/direct-dump.jsonl"
+export TEST_DIRECT_LOCATION='https://cdn.example.test/blob.bin?X-Amz-Signature=syntheticDump'
+: >"$TEST_DIRECT_ORIGIN"
+dump_url='https://origin.example.test/dump.bin?sig=syntheticDump'
+dump_side="$fixture/out/dump.headers"
+printf 'unchanged\n' >"$dump_side"
+run_shim "$fixture/out/dump.bin" "$dump_url" --dump-header "$dump_side"
+check "a protected dump-header request fails before add or origin probe" \
+  '[ "$status" -eq 1 ] && [ "$(reason)" = "direct-response-headers-unavailable" ] && [ "$(add_count)" -eq 0 ] && [ "$(curl_events)" -eq 0 ]'
+check "a protected dump-header request leaves the side file unchanged" \
+  '[ "$(cat "$dump_side")" = "unchanged" ]'
+: >"$TEST_EVENTS"; : >"$TEST_GHD_CALLS"; : >"$TEST_GHD_TASKS"; : >"$TEST_GHD_HTTP"
+rm -f "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr"
+run_shim "$fixture/out/dump.bin" "$dump_url"
+check "the same signed URL and path succeed on the next attempt" \
+  '[ "$status" -eq 0 ] && [ "$(add_count)" -eq 1 ] && [ "$(add_url 0)" = "$dump_url" ] && [ "$(cat "$fixture/out/dump.bin")" = "$TEST_CURL_BODY" ]'
+check "the retry used the same path with one task and no curl" \
+  '[ "$(add_arg 0 --folder)" = "$fixture/out" ] && [ "$(add_arg 0 --name)" = "dump.bin" ] && [ "$(curl_events)" -eq 0 ]'
+
+
 
 # A successful add entry must name the file that was actually written.
 reset
@@ -1692,14 +1772,6 @@ fi
 # 7. A cask body request carries the declared original HTTPS URL directly to
 #    Ghost. The URL is never inferred from the resolved URL or the file name.
 # ===========================================================================
-export TEST_PRIVATE_HOME="$fixture/home"
-mkdir -p "$TEST_PRIVATE_HOME"
-preset_dir="$TEST_PRIVATE_HOME/Library/Application Support/GhostDownloader"
-mkdir -p "$preset_dir"
-write_preset() { printf '%s\n' "$1" >"$preset_dir/UserConfig.json"; }
-# Production is conservative: no UserConfig or no presets means relay. Every
-# direct case starts from one synthetic empty-header preset.
-write_preset '{"Network":{"HeadersPresets":[{"headers":{}}],"CurrentHeadersPreset":0}}'
 declared='https://downloads.example.test/releases/pkg%20one.dmg?download=1#section'
 resolved='https://cdn.example.test/pkg-one.dmg'
 out="$fixture/out/pkg one.incomplete"
@@ -1933,14 +2005,16 @@ run_shim "$guard_output" "$guard_resolved"
 check "cask guard: a different output path stays on the relay" \
       '[ "$status" -eq 0 ] && case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
 
-# Sensitive declared URLs and headers never become a direct task.
+# A signed declared URL is protected, so the bridge sends the resolved URL
+# directly and the signed declaration never leaves the bridge.
 reset
+export TEST_GHD_ADD_MODE=direct
 export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request 'https://downloads.example.test/s.bin?X-Amz-Signature=syntheticGuardSig' "$guard_resolved" "$guard_output")"
 run_shim "$guard_output" "$guard_resolved"
-check "cask guard: a signed declared URL stays on the relay" \
-      '[ "$status" -eq 0 ] && case "$(add_url 0)" in http://127.0.0.1:*) true ;; *) false ;; esac'
+check "cask guard: a signed declared URL uses the resolved URL" \
+     '[ "$status" -eq 0 ] && [ "$(add_url 0)" = "$guard_resolved" ]'
 check "cask guard: the signed value never reaches a ghd call" \
-      '! grep -q "syntheticGuardSig" "$TEST_GHD_CALLS"'
+     '! grep -q "syntheticGuardSig" "$TEST_GHD_CALLS"'
 
 reset
 export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request 'https://syntheticUser:syntheticPass@downloads.example.test/u.bin' "$guard_resolved" "$guard_output")"
@@ -2122,7 +2196,7 @@ def run_case(name, declared, resolved, expected:, checksum: "a" * 64, specs: {},
     request = raw && JSON.parse(raw)
     detail = request ? request.reject { |key, _| key == "headers" }.inspect : "no request"
     if expected
-      ok = !request.nil? && request["version"] == 1 && request["url"] == declared &&
+      ok = !request.nil? && request["version"] == 2 && request["url"] == declared &&
            request["resolved_url"] == resolved &&
            request["output"] == File.join(File.realpath(directory), File.basename(path))
       if ok && expected.is_a?(Hash) && expected.key?(:headers)
@@ -2145,15 +2219,16 @@ run_case("bridge carries public headers",
          expected: { headers: { "accept-language" => "en", "user-agent" => "synthetic/1" } },
          specs: { headers: ["Accept-Language: en", "User-Agent: synthetic/1"] })
 run_case("bridge rejects a missing checksum", benign, cdn, expected: false, checksum: nil)
-run_case("bridge rejects a signed query", "https://downloads.example.test/a.dmg?X-Amz-Signature=s", cdn, expected: false)
+run_case("bridge carries a signed declaration verbatim", "https://downloads.example.test/a.dmg?X-Amz-Signature=synthetic", cdn, expected: true)
 run_case("bridge rejects userinfo", "https://user:pass@downloads.example.test/a.dmg", cdn, expected: false)
 run_case("bridge rejects an authentication fragment",
          "https://downloads.example.test/a.dmg#auth=1", cdn, expected: false)
 run_case("bridge rejects a custom downloader strategy", benign, cdn, expected: false, custom: true)
 run_case("bridge rejects duplicate public headers", benign, cdn, expected: false,
          specs: { headers: ["Accept: one", "Accept: two"] })
-run_case("bridge rejects a sensitive header", benign, cdn, expected: false,
-         specs: { headers: ["Authorization: Bearer synthetic"] })
+run_case("bridge carries a sensitive declaration without changing input", benign, cdn,
+         expected: { headers: { "authorization" => "Bearer synthetic" } },
+         specs: { headers: ["Authorization: Bearer synthetic"] }, input: "synthetic bytes\x00\r\n")
 run_case("bridge ignores another resource's URL", benign, cdn, expected: false,
          fetch_url: "https://downloads.example.test/other.dmg")
 run_case("bridge ignores a different final argument", benign, cdn, expected: false,
@@ -2162,7 +2237,7 @@ run_case("bridge ignores a HEAD probe", benign, cdn, expected: false,
          args: ["--disable", "--location", "--head", "--output", "x", cdn])
 run_case("bridge ignores resume state", benign, cdn, expected: false,
          args: ["--disable", "--location", "--continue-at", "4", "--output", "x", cdn])
-run_case("bridge ignores stdin input", benign, cdn, expected: false, input: "payload")
+run_case("bridge preserves stdin bytes", benign, cdn, expected: true, input: "payload\x00\r\n")
 run_case("bridge ignores an existing output", benign, cdn, expected: false, existing: true)
 run_case("bridge rejects plain HTTP", "http://downloads.example.test/a.dmg", cdn, expected: false)
 
@@ -2627,6 +2702,13 @@ check "non-dump: the body is published through one Ghost task" \
       '[ "$(cat "$fixture/out/plain.bin")" = "$TEST_HTTP_BODY" ] && [ "$(add_count)" -eq 1 ]'
 check "non-dump: no side file is created or touched without --dump-header" \
       '[ "$(cat "$untouched")" = "stale" ] && [ "$(ls "$fixture/out" | grep -c "brew-download-headers")" -eq 1 ]'
+# The fake ghd writes a persistent witness on every forbidden version probe.
+if [ -s "${TEST_GHD_CHILD_TMPDIR}.version" ]; then
+  bad "the suite never invoked ghd --version"
+else
+  ok "the suite never invoked ghd --version"
+fi
+
 # ===========================================================================
 # Summary
 # ===========================================================================

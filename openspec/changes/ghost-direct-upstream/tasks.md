@@ -6,5 +6,5 @@
 - [x] Remove Ghost version checks while retaining executable, instance and Homebrew write guards.
 - [x] Document trust, persistence, one-use links and response-header limitations.
 - [x] Run Ruby syntax, OpenSpec strict validation, whitespace and targeted safety checks.
-- [ ] Independently validate fake-credential routing, failure handling and Homebrew integration.
+- [x] Independently validate fake-credential routing, failure handling and Homebrew integration.
 - [ ] Independently review credential boundaries and final code; record remaining limitations.
