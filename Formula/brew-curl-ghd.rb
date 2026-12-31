@@ -2,9 +2,9 @@ class BrewCurlGhd < Formula
   desc "Route eligible Homebrew file downloads through Ghost Downloader"
   homepage "https://github.com/ercJuL/homebrew-brew-curl-ghd"
   url "https://github.com/ercJuL/homebrew-brew-curl-ghd.git",
-      tag:      "v0.3.1",
-      revision: "336474442531e4b7d7c847497d268da19244fe1a"
-  version "0.3.1"
+      tag:      "v0.4.0",
+      revision: "3c01bdc552aba5b87eb0f62605936aee9ed6de5f"
+  version "0.4.0"
   license "MIT"
 
   head "https://github.com/ercJuL/homebrew-brew-curl-ghd.git", branch: "main"
