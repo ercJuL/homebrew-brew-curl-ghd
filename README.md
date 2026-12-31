@@ -4,6 +4,7 @@
 [Ghost Downloader](https://github.com/XiaoYouChR/Ghost-Downloader-3) 的文件下载器完成，
 其余请求仍由 Homebrew 原本选中的 curl 执行。
 
+**0.4.1** 修正安装和升级时误报 Ghost 未启用的提示。运行 `brew-curl-ghd status` 可查看当前下载器，已选用 Ghost 时无需重新启用。
 **0.4.0** 为交互式 Cask 下载接入 Homebrew 原生进度条，修复 Ghost 预分配文件导致进度提前满格的问题。支持 Warp 稳定版 DMG 原地址直连，并适配 Homebrew 拆分后的下载模块。
 **0.3.1** 修复了 Ghost 预设 Cookie 非空时误触发 `direct-preset` 回退的问题。直连时按预设中的原键名传入空值，无需修改 Ghost 配置。
 
