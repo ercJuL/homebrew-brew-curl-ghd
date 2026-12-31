@@ -150,6 +150,14 @@ class FakeGitHub(release.GitHub):
 
 
 class CandidateTests(unittest.TestCase):
+    def test_formula_upgrade_preserves_setup_guidance(self):
+        formula = (ROOT / release.FORMULA).read_bytes()
+        updated = release.update_formula(formula, VERSION, SOURCE)
+        for contents in (formula, updated):
+            caveats = contents.split(b"  def caveats\n", 1)[1].split(b"    EOS", 1)[0]
+            self.assertNotIn(b"installed but not enabled", caveats)
+            self.assertIn(b"already selected", caveats)
+            self.assertLess(caveats.index(b"brew-curl-ghd status"), caveats.index(b"brew-curl-ghd enable"))
     def test_version_bump_and_only_three_byte_ranges_change(self):
         self.assertEqual(candidate(), CANDIDATE)
         crlf = OLD_FORMULA.replace(b"\n", b"\r\n")

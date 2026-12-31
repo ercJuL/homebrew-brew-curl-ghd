@@ -17,17 +17,17 @@ class BrewCurlGhd < Formula
 
   def caveats
     <<~EOS
-      brew-curl-ghd is installed but not enabled: nothing was changed yet.
-
-      Ghost Downloader must be installed separately, with its command-line
-      tool available as `ghd`. Then:
+      Installing or upgrading brew-curl-ghd does not change your settings.
+      Check which downloader Homebrew is using with:
         brew-curl-ghd status
+
+      If Ghost is already selected, no further setup is needed.
+      To enable it for the first time, install and start Ghost Downloader,
+      make its `ghd` command available on PATH, then run:
         brew-curl-ghd enable
         brew-curl-ghd test
 
-      This adds a marked loader to Homebrew's own utils/curl.sh. Downloads that
-      cannot be preserved exactly fall back to the curl Homebrew selected.
-      Undo with:
+      To remove the integration from Homebrew, run:
         brew-curl-ghd disable
     EOS
   end
