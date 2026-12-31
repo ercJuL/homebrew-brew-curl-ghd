@@ -14,13 +14,20 @@ require_relative "ghost-instance"
 class BrewCurlGhd
   class Error < StandardError; end
 
-  VERSION = "0.3.1"
+  VERSION = "0.4.0"
   # These helpers are shared by the request bridge and its curl child. Only
   # public, dictionary-equivalent headers can be replayed by Ghost's CLI.
   module PublicRequest
     HEADER_NAMES = %w[accept accept-language user-agent].freeze
 
+    # This endpoint identifies a public release. Keep arbitrary query strings
+    # (including additional or repeated parameters) out of this exception.
+    def self.warp_dmg?(value)
+      value.is_a?(String) && value.match?(%r{\Ahttps://app\.warp\.dev/download/brew\?version=v0\.\d{4}(?:\.\d{2}){4}\.stable_\d{2}&package=dmg\z})
+    end
+
     def self.url?(value)
+      return true if warp_dmg?(value)
       return false unless value.is_a?(String) && !value.match?(/[[:space:][:cntrl:]\\]/)
 
       uri = URI.parse(value)
@@ -145,19 +152,100 @@ class BrewCurlGhd
     end
   end
 
+  # Only a pair of byte counts crosses the process boundary. An absent file
+  # means native curl still owns the transfer, even if a bridge was offered.
+  class Progress
+    def initialize(directory)
+      @path = File.join(directory, "bytes")
+    end
+
+    def self.start(directory)
+      return unless directory.is_a?(String) && directory.start_with?("/") &&
+                    File.basename(directory).start_with?("brew-curl-ghd-progress-")
+
+      stat = File.lstat(directory)
+      return unless stat.directory? && stat.uid == Process.uid && (stat.mode & 0o077).zero?
+      return unless Dir.empty?(directory)
+
+      progress = new(directory)
+      progress.publish(0, nil)
+      progress
+    rescue SystemCallError, IOError, ArgumentError
+      nil
+    end
+
+    def publish(received, total)
+      Tempfile.create("update", File.dirname(@path)) do |file|
+        file.write(JSON.generate([received, total]))
+        file.close
+        File.rename(file.path, @path)
+      end
+    rescue SystemCallError, IOError
+      # Display failures never change the transfer result.
+      nil
+    end
+
+    def read
+      data = File.open(@path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+        return [0, nil] unless file.stat.file?
+        file.read(128)
+      end
+      counts = JSON.parse(data.to_s)
+      return [0, nil] unless counts.is_a?(Array) && counts.size == 2 &&
+                             counts[0].is_a?(Integer) && counts[0] >= 0 &&
+                             (counts[1].nil? || (counts[1].is_a?(Integer) && counts[1] > 0 && counts[0] <= counts[1]))
+
+      counts
+    rescue Errno::ENOENT
+      nil
+    rescue SystemCallError, IOError, JSON::ParserError
+      [0, nil]
+    end
+  end
+
   module CaskStrategy
     attr_writer :brew_curl_ghd_request
 
-    # Reuse Homebrew's existing HEAD-derived filename path for signed Casks.
-    # This changes no GET metadata into fabricated response headers. Explicit
-    # --dump-header callers still reach the shim and fail when unsupported.
+    # The queue reads these methods on its display thread. Never run a CLI
+    # there or use the length of a file that Ghost may have preallocated.
+    def fetched_size
+      counts = @brew_curl_ghd_progress&.read
+      counts ? counts.first : super
+    end
+
+    def total_size
+      @brew_curl_ghd_progress&.read&.last || super
+    end
+
+    # Resolve the filename before the body for direct downloads. Ghost cannot
+    # supply curl's GET response headers. Explicit --dump-header stays intact.
     def use_download_headers?
-      return false if BrewCurlGhd.shim_selected? && @brew_curl_ghd_request && DirectRequest.signed?(@brew_curl_ghd_request.fetch("url"))
+      if @brew_curl_ghd_request && BrewCurlGhd.shim_selected?
+        url = @brew_curl_ghd_request.fetch("url")
+        return false if DirectRequest.signed?(url) || PublicRequest.warp_dmg?(url)
+      end
 
       super
     end
 
     private
+
+    def with_ghd_progress
+      return yield(nil) unless $stdout.tty? && !(defined?(::Context) && ::Context.current.quiet?)
+
+      directory = begin
+        Dir.mktmpdir("brew-curl-ghd-progress-")
+      rescue SystemCallError, IOError, ArgumentError
+        return yield(nil)
+      end
+      begin
+        @brew_curl_ghd_progress = Progress.new(directory)
+        yield directory
+      ensure
+        @brew_curl_ghd_progress = nil
+        FileUtils.remove_entry_secure(directory, true)
+      end
+    end
 
     def _fetch(url:, resolved_url:, timeout:)
       previous = @brew_curl_ghd_body_request
@@ -188,9 +276,14 @@ class BrewCurlGhd
            !File.exist?(request.fetch("output")) && !File.symlink?(request.fetch("output"))
           begin
             physical = File.join(File.realpath(File.dirname(request.fetch("output"))), File.basename(request.fetch("output")))
-            env = env.merge("#{PREFIX}CASK_REQUEST" => JSON.generate(request.merge("output" => physical)))
+            request = request.merge("output" => physical)
           rescue SystemCallError, IOError
-            # Parent lookup failed before add; leave this command unmarked.
+            return super(executable, args: args, env: env, **options)
+          end
+          return with_ghd_progress do |directory|
+            request = request.merge("progress_dir" => directory) if directory
+            marked = env.merge("#{PREFIX}CASK_REQUEST" => JSON.generate(request))
+            super(executable, args: args, env: marked, **options)
           end
         end
       end
@@ -219,6 +312,19 @@ class BrewCurlGhd
       "download_strategy/curl_download_strategy.rb" => "c5dc55e5f4589ee55bab067bed1abc275a99cf9dd7a6a437134192c1e1342d79",
       "downloadable.rb" => "bb35106568dbe43617df8042b3c3cc5e6eaab3153f1be6144f0de06095659dbb",
       "utils/curl.rb" => "16324848f2a30c5a10e50d0cfb8b7d9d7e8e6db37f084bd8843338f6e8c55795",
+    },
+    { # Homebrew 4a3ca20c splits strategy and curl helpers into separate files.
+      "cask/download.rb" => "ef8f3e93314f625141f5958e8c1984bf8319c3615d03d6444ea334739ed562a5",
+      "download_strategy/curl_download_strategy.rb" => "8187623aba748694c35513178f8a7f27ddd775e4fab83f0de052acdfa92f0a36",
+      "download_strategy/curl_download_strategy/fetch.rb" => "4dc126d968f361b0e00ae665ed3bf597d226abedf8b862ce371637300e3c1fa0",
+      "download_strategy/curl_download_strategy/metadata.rb" => "7c4fa0a9ad3024c2bc89ec89b1205575cf0a53b4decee25d8df47adb927265ad",
+      "download_strategy/curl_download_strategy/request.rb" => "a102c5cebf2a062cd4595bbcdf7200eb1f6b1e6b1b12d4d8e6d9a3876cd2df34",
+      "downloadable.rb" => "8f044fd9524b3d07f9df537a789b435b31bc3f036b51a69bfd1f95e84359bf93",
+      "utils/curl.rb" => "15d1b5a2f0c6fb613820b4883a9f4470f28b4b947cfd62cc6e2b5270e01279e0",
+      "utils/curl/args.rb" => "1980aee9bbce8b8d6047c4d0c0243fbcd3372783b9478d9b187533a09ca10bda",
+      "utils/curl/download.rb" => "af32456e999fa8f1be00386da6459dd9be115566a84418943d7f4a22d9c1a663",
+      "utils/curl/headers.rb" => "70f889ff57d212ca8433bdc3e91ed3dc04c88a8d47caafb660930842dd910c27",
+      "utils/curl/responses.rb" => "95f77e7788e97bdd09c055b6e3309d1189900e07a1becfa2d08903c423dfad92",
     },
   ].freeze
   PREFIX = "HOMEBREW_BREW_CURL_GHD_"
@@ -616,9 +722,10 @@ class BrewCurlGhd
     compatible = BRIDGE_GROUPS.any? do |group|
       next false unless group.fetch("cask/download.rb") == clean_sha
 
-      %w[download_strategy/curl_download_strategy.rb downloadable.rb utils/curl.rb].all? do |relative|
+      group.all? do |relative, expected|
+        next true if relative == "cask/download.rb" # Checked above without the installed bridge.
         path = File.join(@repository, "Library/Homebrew", relative)
-        !File.symlink?(path) && File.file?(path) && Digest::SHA256.file(path).hexdigest == group.fetch(relative)
+        !File.symlink?(path) && File.file?(path) && Digest::SHA256.file(path).hexdigest == expected
       end
     end
     raise Error, "当前 Homebrew 的 cask 下载结构未经验证。请使用兼容的 Homebrew 检出。" unless compatible

@@ -639,6 +639,7 @@ class CurlGhd
       # here on is final, including an add error or a malformed add response.
       raise TransferError, "output-changed" unless same_parent? && !occupied?(@output) && !occupied?("#{@output}.ghd")
 
+      @progress = BrewCurlGhd::Progress.start(cask_request&.fetch("progress_dir", nil))
       add_args = ["add", relay.url, "--folder", @folder, "--name", @name]
       add_args.concat(relay.headers.flat_map { |key, value| ["--header", "#{key}: #{value}"] }) if @direct
       reply, status = Open3.capture2(@ghost_instance.environment, @ghd, *add_args, stdin_data: "", err: File::NULL)
@@ -715,8 +716,89 @@ class CurlGhd
     stat
   end
 
+  # Poll only the ID returned by add. The wait process remains authoritative.
+  # Nonblocking reads keep a slow or broken query out of the transfer timeout
+  # and cancellation paths. Never persist task JSON (names, paths, errors).
+  class TaskProgress
+    MAX_REPLY = 65_536
+
+    def initialize(progress, ghost, cli, id)
+      @progress, @ghost, @cli, @id = progress, ghost, cli, id
+      @next_query = 0
+    end
+
+    def tick(stream_size)
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      if @pid
+        return stop if now >= @deadline
+
+        while (chunk = @reader.read_nonblock(8192, exception: false))
+          return if chunk == :wait_readable
+          return stop if @reply.bytesize + chunk.bytesize > MAX_REPLY
+
+          @reply << chunk
+        end
+        status = Process.waitpid2(@pid, Process::WNOHANG)
+        return unless status
+
+        @pid = nil
+        @reader.close
+        publish if status.last.success?
+      elsif now >= @next_query
+        # Sample before querying. Ghost may learn a total and preallocate
+        # while the reply is in transit.
+        @stream_size = stream_size
+        @next_query = now + 1
+        @deadline = now + 3
+        @reply = +"".b
+        @reader, writer = IO.pipe
+        @pid = Process.spawn(@ghost.environment, @cli, "task", @id,
+                             in: File::NULL, out: writer, err: File::NULL)
+      end
+    rescue SystemCallError, IOError, GhostInstance::Unavailable, JSON::ParserError, ArgumentError
+      stop
+    ensure
+      writer&.close
+    end
+
+    def stop
+      @reader&.close
+      return unless @pid
+
+      Process.kill("KILL", @pid)
+      Process.detach(@pid)
+    rescue Errno::ESRCH, Errno::ECHILD
+      nil
+    ensure
+      @pid = nil
+    end
+
+    private
+
+    def publish
+      data = JSON.parse(@reply)
+      task = data["result"] if data.is_a?(Hash) && !data.key?("error")
+      return unless task.is_a?(Hash) && task["taskId"] == @id && task["status"] == "running"
+
+      size = task["fileSize"]
+      percent = task["progress"]
+      # HTTP tasks with UNKNOWN size write sequentially. Only use the
+      # observed length when Ghost explicitly confirms this stream mode.
+      if size == 0 && percent == 0 && @stream_size
+        return @progress.publish(@stream_size, nil)
+      end
+      return unless size.is_a?(Integer) && size.between?(1, 2**63 - 1) &&
+                    percent.is_a?(Numeric) && percent.between?(0, 100)
+
+      # Ghost rounds to tenths of a percent, including 100.0 before completion.
+      received = [(size * percent / 100.0).round, size - 1].min
+      @progress.publish(received, size)
+    end
+  end
+
   def wait_for_task(id, relay)
     pid = Process.spawn(@ghost_instance.environment, @ghd, "wait", id, in: File::NULL, out: File::NULL, err: File::NULL)
+    progress = TaskProgress.new(@progress, @ghost_instance, @ghd, id) if @progress
     loop do
       observed = observe_output
       relay.observe(observed) if @direct && observed
@@ -729,10 +811,12 @@ class CurlGhd
       end
       relay.check_failure
       raise TransferError.new("ghd-idle", 28) if relay.idle?
+      progress&.tick(relay.size ? nil : observed&.size)
 
       sleep 0.2
     end
   ensure
+    progress&.stop
     reap(pid) if pid
   end
 

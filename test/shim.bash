@@ -719,11 +719,30 @@ if command == "add":
         reply({"result": [{"url": url, "taskId": task}]})
     reply({"result": [{"url": url, "taskId": task, "name": actual}]})
 
+if command == "task":
+    import time
+    if mode == "hang":
+        time.sleep(30)
+    if mode == "invalid":
+        print("not JSON")
+        raise SystemExit(0)
+    if mode == "error":
+        reply({"error": {"message": "synthetic-private-error"}}, 1)
+    task_id = "tsk_other" if mode == "wrong-id" else rest[0]
+    progress = {"quarter": 25, "stream": 0, "rounded": 100, "invalid-percent": 120}.get(mode, 75)
+    reply({"result": {"taskId": task_id, "status": "running", "progress": progress,
+                      "fileSize": {"unknown": -1, "stream": 0}.get(mode, 12), "name": "synthetic-private-name"}})
+
 if command == "wait":
     known = {line.split("\t")[0] for line in
              open(os.environ["TEST_GHD_TASKS"], encoding="utf-8") if line.strip()}
     with open(os.environ["TEST_GHD_WAIT_PIDS"], "a", encoding="utf-8") as pids:
         pids.write(str(os.getpid()) + "\n")
+    if mode in ("progress", "progress-fail"):
+        import time
+        time.sleep(1.6)
+        if mode == "progress-fail":
+            mode = "fail"
     if mode in ("hang", "hang-ignore-term"):
         # Never returns on its own: the adapter must reclaim exactly this
         # process when it abandons the attempt.
@@ -2050,6 +2069,18 @@ fi
 # 7. A cask body request carries the declared original HTTPS URL directly to
 #    Ghost. The URL is never inferred from the resolved URL or the file name.
 # ===========================================================================
+warp_url='https://app.warp.dev/download/brew?version=v0.2026.12.16.08.18.stable_00&package=dmg'
+warp_output="$fixture/out/Warp.dmg.incomplete"
+warp_resolved='https://cdn.example.test/Warp.dmg'
+reset
+export TEST_GHD_ADD_MODE=direct
+export HOMEBREW_BREW_CURL_GHD_CASK_REQUEST="$(cask_request "$warp_url" "$warp_resolved" "$warp_output" '{}' 12)"
+run_shim "$warp_output" "$warp_resolved"
+check "Warp: Ghost receives the original release URL with no relay" \
+      '[ "$status" -eq 0 ] && [ "$(add_count)" -eq 1 ] && [ "$(wait_count)" -eq 1 ] &&
+       [ "$(add_url 0)" = "$warp_url" ] && [ "$(curl_events)" -eq 0 ] &&
+       grep -q "transport=original-url" "$fixture/log/backend.log" && ! grep -q "relay=" "$fixture/log/backend.log"'
+
 declared='https://downloads.example.test/releases/pkg%20one.dmg?download=1#section'
 resolved='https://cdn.example.test/pkg-one.dmg'
 out="$fixture/out/pkg one.incomplete"
@@ -2449,6 +2480,7 @@ class CurlDownloadStrategy
 
   def system_command(executable, args: [], env: {}, **options)
     @calls << [executable, args.map(&:to_s), env, options]
+    return @simulate.call(env, args) if @simulate
     true
   end
 end
@@ -2558,11 +2590,27 @@ class CurlDownloadStrategy
   end
 end
 
+warp = "https://app.warp.dev/download/brew?version=v0.2026.12.16.08.18.stable_00&package=dmg"
+emit("Warp: allow only the official public DMG release URL",
+     BrewCurlGhd::PublicRequest.url?(warp) &&
+     [warp.sub("app.warp.dev", "app.warp.dev.example.org"), warp.sub("/brew?", "/other?"),
+      warp.sub("stable_00", "secret"), warp.sub("dmg", "pkg"), warp + "&package=dmg",
+      warp + "&extra=1", warp + "#section"].none? { |url| BrewCurlGhd::PublicRequest.url?(url) })
+
 %w[SHIM FORCE PATH].each do |choice|
   ENV["TEST_CURL_PATH"] = ENV.fetch("TEST_CASK_SELECTED_#{choice}")
   shim_selected = choice == "SHIM"
   Dir.mktmpdir("selection-", ENV.fetch("TEST_PRIVATE_HOME")) do |directory|
     path = File.join(directory, "target.incomplete")
+    [warp, warp + "&extra=1", benign].each do |url|
+      download = Cask::Download.new
+      download.fake_checksum = "a" * 64
+      download.fake_strategy = CurlDownloadStrategy.new(path)
+      download.fake_cask = Struct.new(:url).new(FakeUrl.new(url, {}))
+      expected_headers = !(shim_selected && url == warp)
+      emit("Cask #{choice}: only direct Warp opts out of GET naming (#{url == warp ? 'Warp' : 'control'})",
+           download.downloader.use_download_headers? == expected_headers)
+    end
     signed = "https://downloads.example.test/app.dmg?X-Amz-Signature=syntheticNative"
     download = Cask::Download.new
     download.fake_checksum = "a" * 64
@@ -2604,8 +2652,11 @@ end
 end
 ENV.delete("TEST_CURL_PATH")
 
+load File.join(root, "test", "progress.rb")
+
 RUBY
 
+reset
 bridge_out="$fixture/log/bridge.txt"
 if TEST_ADAPTER_ROOT="$repo" /usr/bin/ruby "$fixture/bridge-harness.rb" >"$bridge_out" 2>&1; then
   if grep -q '^CASE ' "$bridge_out"; then

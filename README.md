@@ -4,6 +4,7 @@
 [Ghost Downloader](https://github.com/XiaoYouChR/Ghost-Downloader-3) 的文件下载器完成，
 其余请求仍由 Homebrew 原本选中的 curl 执行。
 
+**0.4.0** 为交互式 Cask 下载接入 Homebrew 原生进度条，修复 Ghost 预分配文件导致进度提前满格的问题。支持 Warp 稳定版 DMG 原地址直连，并适配 Homebrew 拆分后的下载模块。
 **0.3.1** 修复了 Ghost 预设 Cookie 非空时误触发 `direct-preset` 回退的问题。直连时按预设中的原键名传入空值，无需修改 Ghost 配置。
 
 安装本身**不会**改变任何下载行为，只有显式运行 `brew-curl-ghd enable` 才会接管。
@@ -22,7 +23,7 @@ Ghost Downloader 需要单独安装（例如 `brew install --cask ghost-download
 并在应用内安装命令行工具，使 `ghd` 出现在 `PATH` 中。
 
 在 macOS 上，先手动启动一个当前用户的 Ghost 实例。本适配器只连接现有应用：
-每次运行 `ghd add` 或 `ghd wait` 之前，都会检查
+每次运行 `ghd add`、`ghd task` 或 `ghd wait` 之前，都会检查
 `/usr/bin/getconf DARWIN_USER_TEMP_DIR` 返回的系统用户临时目录里的
 `GhostDownloader-<uid>` 是否为当前用户拥有、可连接的 Unix socket。预检仅建立短连接并关闭，不发送任务请求。
 仅给 `ghd` 子进程固定该系统目录的 `TMPDIR`；调用者的 `HOME`、`TMPDIR`、curl 与下载暂存目录保持原样。
@@ -43,7 +44,8 @@ Ghost 的 CLI 自身在连接失败时可能启动应用。预检与子进程连
 `enable` 在 Homebrew 的 `Library/Homebrew/utils/curl.sh` 安装带标记的 curl loader，
 并在 `Library/Homebrew/cask/download.rb` 末尾安装请求级薄桥。启用前核对 curl 选择函数及
 cask/下载策略、Downloadable、curl 工具的已审核摘要；未知结构拒绝修改。已验证 Homebrew
-7.0.19 和包含相同下载调用点的另一组后续源码摘要。`enable --dry-run` 只检查，重复启用可从
+7.0.19 等版本，以及拆分下载策略和 curl 模块后的 `4a3ca20c`。该版本逐个校验拆分后的相关文件。
+`enable --dry-run` 只检查，重复启用可从
 原有仅 loader 的安装升级；安装失败会回滚。`disable` 同时移除两处接入，恢复原始字节；
 标记被改动时报告错误并保留文件。可复核：
 
@@ -55,6 +57,11 @@ git -C "$(brew --repository)" diff -- Library/Homebrew/utils/curl.sh Library/Hom
 `CurlDownloadStrategy` 实例，保存声明 URL 原串，并通过匹配实际 URL、输出路径的正文
 子进程环境传递请求信息。公开头仅接受 `Accept`、`Accept-Language`、`User-Agent` 单值字段。
 公开请求不能满足直连条件时继续采用既有中继；元数据、API、HEAD、续传和其他未接管请求仍交 curl。
+
+Warp 稳定版的 `https://app.warp.dev/download/brew?version=v0.YYYY.MM.DD.hh.mm.stable_NN&package=dmg`
+由 Homebrew 先解析文件名，再把完整声明地址交给 Ghost。此规则仅匹配该域名、路径和参数格式。
+排查时，`transport=original-url` 表示 Ghost 直接请求原地址。`relay=stream` 表示 Ghost
+从本地中继接收正文，由 curl 连接上游。缓存命中时不会创建新任务。
 
 GHCR Bottle、带源站认证的文件以及可重复使用的签名 URL，默认尝试真实上游直连。三类可以
 重叠：签名 URL 保留原始编码、参数顺序、重复键和值，通过 `ghd add <真实上游 URL>` 提交；
@@ -166,6 +173,18 @@ add 改名、add/wait 失败、任务响应无效、输出或摘要错误均返�
   （遇到被改动的标记会报告并保留原文件）。
 - 卸载前运行 `brew-curl-ghd disable`，以清除启用配置和 loader。
 - 排查分流时可以设置 `HOMEBREW_BREW_CURL_GHD_LOG` 为自己有权写入的日志绝对路径。`backend=ghd outcome=published` 表示 Ghost 已交付完整文件。`relay=upstream-range` 表示中继已收到并验证上游 206 和对应范围。日志只记录分类、阶段和原因。
+
+## 终端下载进度
+
+在交互终端中，接入原地址桥的 Cask 正文下载会在 Homebrew 原生队列显示进度。
+Ghost 可能在开始时就把文件扩展到最终大小，所以适配器在创建任务前先报告 0 字节。
+随后约每秒用 `ghd task <本次任务 ID>` 查询一次，按 `fileSize` 和 `progress` 换算已收字节。
+Ghost 4.7.3 的百分比只精确到 0.1%，显示值是估算值。下载结果仍由 `ghd wait` 和原有校验决定。
+
+每次请求单独创建私有临时目录，只原子写入字节数和总大小，命令退出时清理。
+对于 Ghost 确认总大小未知的顺序流，显示已写入字节数，不计算百分比。
+查询失败或超时时保留上次可用进度，首次取得有效数据前可能显示 0。
+查询不会阻塞 Homebrew 的界面线程。静默模式和非交互输出不轮询，原生 curl 回退仍按文件大小显示。
 
 ## 发布新版本
 
