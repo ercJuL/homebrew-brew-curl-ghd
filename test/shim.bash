@@ -372,6 +372,12 @@ def emit(status, headers, payload):
     sys.stdout.buffer.write(payload)
     sys.stdout.buffer.flush()
 
+if mode == "manifest":
+    assert "--location" in argv and "--head" not in argv and "--range" not in argv
+    assert "--header" in argv and "@-" in argv
+    assert sys.stdin.buffer.read() == b"Authorization: Bearer syntheticManifest\r\n"
+    emit("200 OK", ["Content-Type: application/vnd.oci.image.index.v1+json"], body)
+    raise SystemExit(0)
 if mode.startswith("direct-origin"):
     # No network: honour curl's distinct header FD and body output channel.
     stdin = sys.stdin.buffer.read()
@@ -1442,6 +1448,30 @@ check "cross-source: protected Cookie conjunction fails before add or HEAD" \
 check "cross-source: no payload, relay or sensitive diagnostics" \
   '[ ! -e "$fixture/out/ghost.bin" ] && [ ! -s "$TEST_GHD_HTTP" ] && ! grep -q "syntheticCompare" "$fixture/log/backend.log" "$fixture/log/stdout" "$fixture/log/stderr"'
 
+# GHCR serves manifests directly, even when authentication is supplied via stdin.
+manifest_base="https://ghcr.io/v2/homebrew/core"
+manifest_digest="sha256:$(printf '%064d' 1)"
+for ref in "fd/manifests/$manifest_digest" "nested/tool/manifests/10.5.2-1"; do
+  reset
+  export TEST_CURL_MODE=manifest
+  run_shim "$fixture/out/manifest.json" "$manifest_base/$ref" \
+    --header "Accept: application/vnd.oci.image.index.v1+json" --header '@-' \
+    < <(printf 'Authorization: Bearer syntheticManifest\r\n')
+  check "GHCR $ref: native GET receives untouched stdin and writes the response" \
+    '[ "$status" -eq 0 ] && [ "$(reason)" = ghcr-manifest ] && [ "$(curl_events)" -eq 1 ] && [ "$(cat "$fixture/out/manifest.json")" = "$TEST_CURL_BODY" ]'
+  check "GHCR $ref: no Ghost task or credential in logs" \
+    '[ ! -s "$TEST_GHD_CALLS" ] && ! grep -q syntheticManifest "$fixture/log/backend.log" "$fixture/log/stderr"'
+done
+reset
+export TEST_CURL_MODE=error
+run_shim "$fixture/out/manifest.json" "$manifest_base/fd/manifests/$manifest_digest" --header "Authorization: Bearer syntheticManifest"
+check "GHCR manifest: preserve native failure without retry or Ghost" \
+  '[ "$status" -eq 7 ] && [ "$(curl_events)" -eq 1 ] && [ "$(add_count)" -eq 0 ]'
+reset
+run_shim "$fixture/out/foreign.bin" "https://example.test/v2/homebrew/core/fd/manifests/$manifest_digest" \
+  --header "Authorization: Bearer syntheticManifest"
+check "GHCR manifest: a lookalike path on another host stays protected" \
+  '[ "$status" -ne 0 ] && [ "$(reason)" != ghcr-manifest ] && [ "$(add_count)" -eq 0 ]'
 # Protected origin resolution uses one bounded request, then only Ghost.
 for protected_case in auth ghcr; do
   reset

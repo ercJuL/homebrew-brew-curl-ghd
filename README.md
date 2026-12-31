@@ -4,6 +4,8 @@
 [Ghost Downloader](https://github.com/XiaoYouChR/Ghost-Downloader-3) 的文件下载器完成，
 其余请求仍由 Homebrew 原本选中的 curl 执行。
 
+**0.4.2** 修复 GHCR Bottle Manifest 请求触发 `direct-origin-response` 导致 `brew upgrade` 中止的问题。Homebrew 使用原生 curl 获取清单，Ghost 仍负责下载 Bottle 安装包，适配器会校验 SHA-256。
+
 **0.4.1** 修正安装和升级时误报 Ghost 未启用的提示。运行 `brew-curl-ghd status` 可查看当前下载器，已选用 Ghost 时无需重新启用。
 **0.4.0** 为交互式 Cask 下载接入 Homebrew 原生进度条，修复 Ghost 预分配文件导致进度提前满格的问题。支持 Warp 稳定版 DMG 原地址直连，并适配 Homebrew 拆分后的下载模块。
 **0.3.1** 修复了 Ghost 预设 Cookie 非空时误触发 `direct-preset` 回退的问题。直连时按预设中的原键名传入空值，无需修改 Ghost 配置。
@@ -130,6 +132,7 @@ add 改名、add/wait 失败、任务响应无效、输出或摘要错误均返�
 |---|---|
 | SHA-256 公开 HTTPS Cask，公开单值头 | Ghost 收到声明原串；不满足既有直连条件时保留普通中继 |
 | 可重复签名 URL，无源站秘密和会话语义 | Ghost 收到原串及公开头，不增加适配器探测 |
+| GHCR Bottle Manifest（`/v2/homebrew/core/…/manifests/<摘要或标签>`） | 由 Homebrew 选定的 curl 按原请求获取 JSON，保留认证头和内容协商，不创建 Ghost 任务 |
 | GHCR blob（仅 unsigned `/blobs/sha256:...`） | 原站单次不跟跳、1 字节 GET（不落盘）解析签名 HTTPS CDN；剥除全部源站头，Ghost 直连 CDN，保留原 blob SHA-256 核验 |
 | 其他源站认证文件，原 URL 无签名且需要源站头 | 复用 Homebrew 解析结果，或原站单次不跟跳 HEAD；剥除全部源站头，Ghost 直连签名 HTTPS Location，保留已知大小与命名 |
 | 签名 Cask 已被 Homebrew 解析到 HTTPS CDN | 使用解析地址，保留头部删除规则和已知文件名 |
@@ -139,6 +142,9 @@ add 改名、add/wait 失败、任务响应无效、输出或摘要错误均返�
 | 输出/旁文件已存在、目标忙、任务失败、命名或 SHA 错误 | 非零，保留已有和部分文件，不自动重下 |
 
 `brew fetch` 之外没有 `--location --output` 的元数据、API 请求和 GHCR 认证交换仍由 curl 处理。
+
+并行升级时，如果一个必需的下载失败，Homebrew 可能提前退出。已提交给 Ghost 的其他直连任务仍可继续，
+适配器不会自动删除任务或半成品。先检查 Homebrew 最后的报错，等相关任务结束后再重试升级。
 
 输出声明一旦取得，任何异常都会返回失败，避免竞争中的覆盖和重复请求。输出或旁文件
 已存在时也直接拒绝；请先核对已有文件，或由 Homebrew 选择新的下载目标。

@@ -30,6 +30,7 @@ class CurlGhd
   PREFIX = "HOMEBREW_BREW_CURL_GHD_"
   FLAGS = %w[--globoff -g --fail -f --silent -s --show-error -S --progress-bar --no-progress-meter].freeze
   BLOB_PATH = %r{\A/v2/homebrew/core/(?:[a-z0-9][a-z0-9+._-]*/)+blobs/sha256:([0-9a-f]{64})\z}
+  MANIFEST_PATH = %r{\A/v2/homebrew/core/(?:[a-z0-9][a-z0-9+._-]*/)+manifests/(?:sha256:[0-9a-f]{64}|[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})\z}
   HEADER_DUMP_LIMIT = 1_048_576
   GHCR_BODY_LIMIT = 1
 
@@ -575,7 +576,13 @@ class CurlGhd
     if !@globoff && [uri.path, uri.query, uri.fragment].compact.any? { |part| part.match?(/[{}\[\]]/) }
       raise Fallback, "url-glob"
     end
-    @digest = uri.path[BLOB_PATH, 1] if uri.scheme == "https" && uri.host.downcase == "ghcr.io" && uri.port == 443
+    if uri.scheme == "https" && uri.host.downcase == "ghcr.io" && uri.port == 443
+      # OCI manifests return JSON directly. Let curl handle authentication and
+      # content negotiation before we consume @- headers or claim the output.
+      raise Fallback, "ghcr-manifest" if !uri.userinfo && !uri.query && !uri.fragment && MANIFEST_PATH.match?(uri.path)
+
+      @digest = uri.path[BLOB_PATH, 1]
+    end
     @protected_route = direct_required?
     @direct = true if @protected_route
     # A pipe cannot rewind an error body on retry. With --fail curl suppresses
